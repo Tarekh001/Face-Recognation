@@ -7,6 +7,75 @@ BEGIN;
 
 CREATE SCHEMA IF NOT EXISTS backup_legacy;
 
+-- 0. Prasyarat Skema (Aman untuk server versi lama yang belum memiliki tabel/kolom terbaru)
+CREATE TABLE IF NOT EXISTS public.master_jam_kerja (
+    id SERIAL PRIMARY KEY,
+    nama_shift VARCHAR(100) NOT NULL,
+    jam_masuk TIME NOT NULL,
+    jam_pulang TIME NOT NULL,
+    mulai_scan_masuk TIME NOT NULL,
+    akhir_scan_masuk TIME NOT NULL,
+    mulai_scan_pulang TIME NOT NULL,
+    akhir_scan_pulang TIME NOT NULL,
+    menit_toleransi INTEGER DEFAULT 0,
+    is_lintas_hari BOOLEAN DEFAULT FALSE,
+    abaikan_libur BOOLEAN DEFAULT FALSE,
+    opd_id INTEGER REFERENCES public.master_opd(id) ON DELETE SET NULL,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS public.roster_jadwal_shift (
+    id SERIAL PRIMARY KEY,
+    user_id INTEGER,
+    non_asn_id INTEGER,
+    tanggal DATE NOT NULL,
+    jam_kerja_id INTEGER NOT NULL REFERENCES public.master_jam_kerja(id) ON DELETE RESTRICT,
+    keterangan VARCHAR(100),
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+ALTER TABLE public.devices
+    ADD COLUMN IF NOT EXISTS anti_spoofing_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+
+ALTER TABLE public.jadwal_kegiatan
+    ADD COLUMN IF NOT EXISTS is_global BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN IF NOT EXISTS jam_mulai TIME,
+    ADD COLUMN IF NOT EXISTS jam_selesai TIME;
+
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'data_pegawai' AND column_name = 'id' AND column_default IS NULL
+    ) THEN
+        CREATE SEQUENCE IF NOT EXISTS public.data_pegawai_id_seq;
+        PERFORM setval('public.data_pegawai_id_seq', COALESCE((SELECT MAX(id) FROM public.data_pegawai), 1), true);
+        ALTER TABLE public.data_pegawai ALTER COLUMN id SET DEFAULT nextval('public.data_pegawai_id_seq');
+    END IF;
+
+    IF EXISTS (
+        SELECT 1 FROM information_schema.tables
+        WHERE table_schema = 'public' AND table_name = 'users'
+    ) THEN
+        ALTER TABLE public.users
+            ADD COLUMN IF NOT EXISTS jam_kerja_id INTEGER REFERENCES public.master_jam_kerja(id) ON DELETE SET NULL,
+            ADD COLUMN IF NOT EXISTS approval_status VARCHAR(20) DEFAULT 'approved',
+            ADD COLUMN IF NOT EXISTS is_face_registered BOOLEAN DEFAULT FALSE;
+    END IF;
+
+    IF EXISTS (
+        SELECT 1 FROM information_schema.tables
+        WHERE table_schema = 'public' AND table_name = 'presensi'
+    ) THEN
+        ALTER TABLE public.presensi
+            ADD COLUMN IF NOT EXISTS tanggal_tugas DATE,
+            ADD COLUMN IF NOT EXISTS jam_kerja_id INTEGER REFERENCES public.master_jam_kerja(id) ON DELETE SET NULL,
+            ADD COLUMN IF NOT EXISTS status_kehadiran VARCHAR(20) DEFAULT 'ON_TIME',
+            ADD COLUMN IF NOT EXISTS keterlambatan_menit INTEGER DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS foto_presensi TEXT;
+    END IF;
+END $$;
+
 -- 1. Buat Tabel Identitas Khusus ASN & Admin (users_asn)
 CREATE TABLE IF NOT EXISTS public.users_asn (
     user_id SERIAL PRIMARY KEY,
@@ -133,9 +202,9 @@ BEGIN
         )
         SELECT
             u.user_id,
-            u.user_nip,
+            LEFT(u.user_nip, 16),
             COALESCE(u.nama_lengkap, u.user_nip),
-            COALESCE(u.opd_id, 1),
+            COALESCE(u.opd_id, (SELECT id FROM public.master_opd ORDER BY id LIMIT 1)),
             u.jam_kerja_id,
             COALESCE(u.is_face_registered, FALSE),
             COALESCE(u.approval_status, 'approved'),
@@ -198,7 +267,7 @@ BEGIN
             p.foto_presensi
         FROM public.presensi p
         JOIN public.users_non_asn una
-          ON p.user_pin = una.nik
+          ON LEFT(p.user_pin, 16) = una.nik
         ON CONFLICT (log_id) DO NOTHING;
     END IF;
 END $$;
@@ -238,11 +307,31 @@ ALTER TABLE public.roster_jadwal_shift
     ADD CONSTRAINT roster_jadwal_shift_non_asn_id_fkey
     FOREIGN KEY (non_asn_id) REFERENCES public.users_non_asn(non_asn_id) ON DELETE CASCADE;
 
+CREATE UNIQUE INDEX IF NOT EXISTS uq_roster_user_tanggal
+    ON public.roster_jadwal_shift(user_id, tanggal)
+    WHERE user_id IS NOT NULL;
+
 CREATE UNIQUE INDEX IF NOT EXISTS uq_roster_non_asn_tanggal
     ON public.roster_jadwal_shift(non_asn_id, tanggal)
     WHERE non_asn_id IS NOT NULL;
 
 -- 7. Arahkan Foreign Key Tabel Pendukung ke users_asn
+DELETE FROM public.user_akses_opd
+WHERE user_nip NOT IN (SELECT nip FROM public.users_asn);
+
+DELETE FROM public.user_admin
+WHERE user_id NOT IN (SELECT user_id FROM public.users_asn);
+
+UPDATE public.devices
+SET registered_by = NULL
+WHERE registered_by IS NOT NULL
+  AND registered_by NOT IN (SELECT user_id FROM public.users_asn);
+
+UPDATE public.audit_logs
+SET actor_user_id = NULL
+WHERE actor_user_id IS NOT NULL
+  AND actor_user_id NOT IN (SELECT user_id FROM public.users_asn);
+
 ALTER TABLE public.jadwal_kegiatan
     DROP CONSTRAINT IF EXISTS jadwal_kegiatan_created_by_fkey;
 ALTER TABLE public.jadwal_kegiatan
