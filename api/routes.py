@@ -4,6 +4,7 @@ import pickle
 import math
 import jwt
 import shutil
+from sqlalchemy.exc import IntegrityError
 from models import (
     db,
     User,
@@ -29,8 +30,24 @@ from models import (
 )
 from functools import wraps
 from flask import Blueprint, request, jsonify
-from api.facenet_utils import get_embedding, get_embeddings, compare_faces, read_txt, is_valid_image, register_user_and_generate_embeddings
-from config.config import EMBEDDINGS_DIR, TEMP_DIR, THRESHOLD
+from api.facenet_utils import (
+    get_embedding,
+    get_embeddings,
+    compare_faces,
+    score_face_identity,
+    read_txt,
+    is_valid_image,
+    register_user_and_generate_embeddings,
+)
+from config.config import (
+    EMBEDDINGS_DIR,
+    ADMIN_EMBEDDINGS_DIR,
+    TEMP_DIR,
+    THRESHOLD,
+    FACE_MEAN_THRESHOLD,
+    FACE_MARGIN_GAP,
+    FACE_OUTLIER_MIN_COHERENCE,
+)
 from uuid import uuid4
 from datetime import datetime, timedelta, date as date_type, time as time_type
 import pytz
@@ -158,9 +175,18 @@ def token_required(f):
 def init_super_admin():
     from models import DataPegawai
 
-    opd = MasterOpd.query.filter_by(kode_opd="OPD-001").first()
+    opd = MasterOpd.query.filter(
+        db.or_(
+            MasterOpd.kode_opd.in_(["OPD-001", "031700000000000"]),
+            MasterOpd.nama_opd == "Dinas Komunikasi dan Informatika",
+        )
+    ).first()
     if not opd:
-        opd = MasterOpd(nama_opd="Dinas Komunikasi dan Informatika", kode_opd="OPD-001")
+        opd = MasterOpd(
+            nama_opd="Dinas Komunikasi dan Informatika",
+            kode_opd="031700000000000",
+            kategori_unit="OPD_INDUK",
+        )
         db.session.add(opd)
         db.session.commit()
 
@@ -203,6 +229,7 @@ def init_super_admin():
             verified=True,
         )
         db.session.add(web_device)
+        db.session.flush()  # Pastikan devices.sn ter-insert sebelum sn_mesin merujuk FK devices.sn
         # Pemetaan ke OPD Diskominfo
         web_mapping = SnMesin.query.get("WEB_APP_01")
         if not web_mapping:
@@ -528,6 +555,115 @@ def _check_date_holiday(target_date, id_holidays_cache=None, custom_holiday_map=
     return False, None, None
 
 
+def _get_opd_candidate_ids(opd_id):
+    """Mengembalikan himpunan NIP/NIK user yang terasosiasi ke OPD tertentu."""
+    candidate_ids = set()
+    if opd_id is None:
+        return candidate_ids
+
+    for u in UserAsn.query.filter_by(opd_id=opd_id).all():
+        if u.nip:
+            candidate_ids.add(u.nip)
+    for akses in UserAksesOpd.query.filter_by(opd_id=opd_id, approval_status='approved').all():
+        if akses.user_nip:
+            candidate_ids.add(akses.user_nip)
+    for na in UserNonAsn.query.filter_by(opd_id=opd_id).all():
+        if na.nik:
+            candidate_ids.add(na.nik)
+    return candidate_ids
+
+
+def _match_face_multi_gate(
+    test_embedding,
+    candidate_ids=None,
+    centroid_threshold=THRESHOLD,
+    mean_threshold=FACE_MEAN_THRESHOLD,
+    margin_gap=FACE_MARGIN_GAP,
+    require_margin=True,
+    allow_admin_dir_fallback=False,
+):
+    """
+    Pencocokan wajah Multi-Gate (Centroid + Mean + Margin Gap Top1 vs Top2).
+    Mengembalikan dict hasil evaluasi beserta detail top1/top2 untuk logging.
+    """
+    scored = []
+    if candidate_ids is None:
+        folders = [
+            f for f in os.listdir(EMBEDDINGS_DIR)
+            if os.path.isdir(os.path.join(EMBEDDINGS_DIR, f))
+        ]
+    else:
+        folders = list(candidate_ids)
+
+    for folder_name in folders:
+        pkl_path = os.path.join(EMBEDDINGS_DIR, folder_name, f"{folder_name}.pkl")
+        txt_path = os.path.join(EMBEDDINGS_DIR, folder_name, f"{folder_name}.txt")
+        if (not os.path.exists(pkl_path)) and allow_admin_dir_fallback:
+            pkl_path = os.path.join(ADMIN_EMBEDDINGS_DIR, folder_name, f"{folder_name}.pkl")
+            txt_path = os.path.join(ADMIN_EMBEDDINGS_DIR, folder_name, f"{folder_name}.txt")
+
+        if not os.path.exists(pkl_path):
+            continue
+
+        with open(pkl_path, "rb") as f:
+            known_embeddings = pickle.load(f)
+
+        cent_sim, mean_sim, max_sim = score_face_identity(
+            test_embedding, known_embeddings, FACE_OUTLIER_MIN_COHERENCE
+        )
+        if os.path.exists(txt_path):
+            cand_nip, cand_name = read_txt(txt_path)
+        else:
+            cand_nip, cand_name = folder_name, folder_name
+
+        scored.append({
+            "nip": cand_nip,
+            "name": cand_name,
+            "centroid": cent_sim,
+            "mean": mean_sim,
+            "max": max_sim,
+            "sample_count": len(known_embeddings) if known_embeddings else 0,
+        })
+
+    if not scored:
+        return {
+            "matched": False,
+            "reason": "NO_CANDIDATES",
+            "evaluated": 0,
+            "top1": None,
+            "top2": None,
+            "margin_gap": 0.0,
+        }
+
+    scored.sort(key=lambda r: (r["centroid"], r["mean"]), reverse=True)
+    top1 = scored[0]
+    top2 = scored[1] if len(scored) >= 2 else None
+    actual_gap = (top1["centroid"] - top2["centroid"]) if top2 else 1.0
+
+    effective_mean_thr = 0.0 if top1["sample_count"] <= 1 else mean_threshold
+    passed_centroid = top1["centroid"] >= centroid_threshold
+    passed_mean = top1["mean"] >= effective_mean_thr
+    passed_gap = (not require_margin) or (top2 is None) or (actual_gap >= margin_gap)
+
+    matched = bool(passed_centroid and passed_mean and passed_gap)
+    reason = "MATCH"
+    if not passed_centroid:
+        reason = "BELOW_CENTROID_THRESHOLD"
+    elif not passed_mean:
+        reason = "BELOW_MEAN_THRESHOLD"
+    elif not passed_gap:
+        reason = "AMBIGUOUS_MARGIN_GAP"
+
+    return {
+        "matched": matched,
+        "reason": reason,
+        "evaluated": len(scored),
+        "top1": top1,
+        "top2": top2,
+        "margin_gap": actual_gap,
+    }
+
+
 # ==========================================
 # 3. PREDICT Wajah (Multi-Shift & 5 Core Shift Rules)
 # ==========================================
@@ -553,7 +689,7 @@ def predict():
     image_path = os.path.join(TEMP_DIR, temp_filename)
     photo.save(image_path)
 
-    test_embedding, test_embedding_flip = get_embeddings(image_path)
+    test_embedding = get_embedding(image_path, allow_fallback=False)
 
     if test_embedding is None:
         try:
@@ -561,26 +697,27 @@ def predict():
                 os.remove(image_path)
         except Exception:
             pass
-        return jsonify({"error": "Failed to extract face embedding"}), 500
+        return jsonify({
+            "error": "NO_FACE_DETECTED",
+            "message": "Wajah tidak terdeteksi dengan jelas. Posisikan wajah tegak menghadap kamera."
+        }), 400
 
-    best_nip, best_name, best_similarity = "unknown", "unknown", 0.0
+    candidate_ids = _get_opd_candidate_ids(device.opd_id)
+    match_res = _match_face_multi_gate(
+        test_embedding,
+        candidate_ids=candidate_ids,
+        centroid_threshold=THRESHOLD,
+        mean_threshold=FACE_MEAN_THRESHOLD,
+        margin_gap=FACE_MARGIN_GAP,
+        require_margin=True,
+    )
+    top1 = match_res["top1"]
+    top2 = match_res["top2"]
+    best_nip = top1["nip"] if top1 else "unknown"
+    best_name = top1["name"] if top1 else "unknown"
+    best_similarity = top1["centroid"] if top1 else 0.0
 
-    for folder_name in os.listdir(EMBEDDINGS_DIR):
-        pkl_path = os.path.join(EMBEDDINGS_DIR, folder_name, f"{folder_name}.pkl")
-        txt_path = os.path.join(EMBEDDINGS_DIR, folder_name, f"{folder_name}.txt")
-
-        if not os.path.exists(pkl_path) or not os.path.exists(txt_path):
-            continue
-
-        with open(pkl_path, "rb") as f:
-            known_embeddings = pickle.load(f)
-
-        similarity = compare_faces(test_embedding, known_embeddings, THRESHOLD, test_embedding_flip)
-        if similarity > best_similarity:
-            best_similarity = similarity
-            best_nip, best_name = read_txt(txt_path)
-
-    if best_nip != "unknown" and best_similarity >= THRESHOLD:
+    if match_res["matched"] and best_nip != "unknown":
         similarity_pct = float(round(best_similarity * 100, 1))
         user = UserAsn.query.filter_by(nip=best_nip).first() or UserNonAsn.query.filter_by(nik=best_nip).first()
         if user:
@@ -706,8 +843,21 @@ def predict():
                 try:
                     if os.path.exists(image_path): os.remove(image_path)
                 except Exception: pass
-                print(f"\n🟡 [FACE-AI] DUPLICATE: {user.nama_lengkap} (ID: {best_nip}) | Similarity: {similarity_pct}% | Sudah {status_absen} untuk tanggal tugas {tanggal_tugas}\n")
-                return jsonify({"message": f"Anda sudah melakukan presensi {status_absen} untuk jadwal tanggal {tanggal_tugas.strftime('%d-%m-%Y')}."}), 400
+                status_label = "Masuk" if status_absen == "IN" else "Pulang"
+                waktu_sebelumnya = existing_log.waktu_scan.strftime("%H:%M:%S") if existing_log.waktu_scan else "-"
+                tgl_str = tanggal_tugas.strftime("%d-%m-%Y")
+                print(f"\n🟡 [FACE-AI] DUPLICATE: {user.nama_lengkap} (ID: {best_nip}) | Centroid: {similarity_pct}% | Sudah {status_absen} untuk {tanggal_tugas}\n")
+                return jsonify({
+                    "error": "DUPLICATE_ATTENDANCE",
+                    "is_duplicate": True,
+                    "nip": best_nip,
+                    "name": user.nama_lengkap,
+                    "tipe_absen": status_absen,
+                    "status": f"Presensi {status_absen} Sudah Tercatat",
+                    "waktu": waktu_sebelumnya,
+                    "tanggal_tugas": tgl_str,
+                    "message": f"{user.nama_lengkap} sudah melakukan presensi {status_label} pada pukul {waktu_sebelumnya} ({tgl_str}).",
+                }), 400
 
             # 3. RULE 3: Hitung Keterlambatan Terpusat (Grace Period = jam_masuk + menit_toleransi)
             status_kehadiran = "ON_TIME"
@@ -772,9 +922,11 @@ def predict():
                 except Exception as spot_err:
                     print(f"⚠️ [SPOT-SYNC] Peringatan sinkronisasi SPOT: {spot_err}")
 
+            mean_pct = round(top1["mean"] * 100, 1) if top1 else 0.0
+            gap_pct = round(match_res["margin_gap"] * 100, 1)
             late_info = f" | Terlambat: {keterlambatan_menit} menit" if status_kehadiran == "LATE" else ""
             sync_tag = " [OFFLINE-SYNC]" if is_offline_sync else ""
-            print(f"\n🟢 [FACE-AI]{sync_tag} MATCH: {best_name} (NIP: {best_nip}) | Shift: {active_shift['nama_shift']} (Tugas: {tanggal_tugas}) | Similarity: {similarity_pct}% | Status: {status_absen} | {status_kehadiran}{late_info}")
+            print(f"\n🟢 [FACE-AI]{sync_tag} MATCH: {best_name} (NIP: {best_nip}) | Shift: {active_shift['nama_shift']} (Tugas: {tanggal_tugas}) | Centroid: {similarity_pct}% | Mean: {mean_pct}% | Gap: {gap_pct}% | Evaluated: {match_res['evaluated']} | Status: {status_absen} | {status_kehadiran}{late_info}")
             print(f"   ↳ Waktu: {now.strftime('%H:%M:%S')} | Device: {device_klien_sn} | AttendanceID: {attendance_id} | Foto: {foto_url or '-'}\n")
             
             return jsonify({
@@ -790,18 +942,22 @@ def predict():
                 "is_offline_sync": is_offline_sync
             }), 200
 
-    # ── STRICT REJECTION: Wajah tidak dikenali atau di bawah threshold ──
+    # ── STRICT REJECTION: Wajah tidak dikenali atau gagal multi-gate ──
     try:
         if os.path.exists(image_path):
             os.remove(image_path)
     except Exception:
         pass
     similarity_pct = float(round(best_similarity * 100, 1))
-    print(f"\n🔴 [FACE-AI] UNKNOWN FACE! | Highest Similarity: {similarity_pct}% | Threshold: {round(THRESHOLD * 100, 1)}%")
-    if best_name != "unknown":
-        print(f"   ↳ Closest match: {best_name} (NIP: {best_nip}) — skor di bawah threshold\n")
+    mean_pct = float(round(top1["mean"] * 100, 1)) if top1 else 0.0
+    gap_pct = float(round(match_res["margin_gap"] * 100, 1))
+    print(f"\n🔴 [FACE-AI] UNKNOWN FACE ({match_res['reason']}) | Centroid: {similarity_pct}% (Min: {round(THRESHOLD * 100, 1)}%) | Mean: {mean_pct}% (Min: {round(FACE_MEAN_THRESHOLD * 100, 1)}%) | Gap: {gap_pct}% (Min: {round(FACE_MARGIN_GAP * 100, 1)}%) | Evaluated: {match_res['evaluated']}")
+    if top1:
+        print(f"   ↳ Top1: {top1['name']} ({top1['nip']})")
+    if top2:
+        print(f"   ↳ Top2: {top2['name']} ({top2['nip']}) | Centroid: {round(top2['centroid'] * 100, 1)}%\n")
     else:
-        print(f"   ↳ Tidak ada embedding yang cocok di database\n")
+        print("   ↳ Tidak ada kandidat kedua atau database OPD kosong\n")
 
     return jsonify({
         "error": "UNKNOWN_FACE",
@@ -852,16 +1008,17 @@ def predict_unlock():
     image_path = os.path.join(TEMP_DIR, temp_filename)
     photo.save(image_path)
 
-    test_embedding, test_embedding_flip = get_embeddings(image_path)
-    os.remove(image_path)
+    test_embedding = get_embedding(image_path, allow_fallback=False)
+    try:
+        if os.path.exists(image_path):
+            os.remove(image_path)
+    except Exception:
+        pass
 
     if test_embedding is None:
         return jsonify({"error": "Wajah tidak terdeteksi. Pastikan wajah terlihat jelas."}), 400
 
     # --- Cari kecocokan HANYA di antara Admin yang berhak meng-unlock device ini ---
-    # 1. Super Admin: berhak membuka menu di semua kiosk/device
-    # 2. Admin OPD: berhak membuka menu di device instansinya (user.opd_id == device.opd_id)
-    # ASN biasa sama sekali TIDAK dievaluasi demi mencegah false-match blocking.
     admin_query = User.query.filter(User.role.in_(['super_admin', 'admin_opd']))
     if device.opd_id:
         admin_query = admin_query.filter(
@@ -869,28 +1026,28 @@ def predict_unlock():
         )
     eligible_admins = {u.nip: u for u in admin_query.all() if u.nip}
 
-    best_nip, best_name, best_similarity = "unknown", "unknown", 0.0
-    for nip, admin_user in eligible_admins.items():
-        pkl_path = os.path.join(EMBEDDINGS_DIR, nip, f"{nip}.pkl")
-        txt_path = os.path.join(EMBEDDINGS_DIR, nip, f"{nip}.txt")
-
-        if not os.path.exists(pkl_path):
-            continue
-
-        with open(pkl_path, "rb") as f:
-            known_embeddings = pickle.load(f)
-
-        similarity = compare_faces(test_embedding, known_embeddings, THRESHOLD, test_embedding_flip)
-        if similarity > best_similarity:
-            best_similarity = similarity
-            best_nip = nip
-            best_name = admin_user.nama_lengkap
-
+    match_res = _match_face_multi_gate(
+        test_embedding,
+        candidate_ids=list(eligible_admins.keys()),
+        centroid_threshold=THRESHOLD,
+        mean_threshold=0.70,
+        margin_gap=FACE_MARGIN_GAP,
+        require_margin=False,
+        allow_admin_dir_fallback=True,
+    )
+    top1 = match_res["top1"]
+    best_nip = top1["nip"] if top1 else "unknown"
+    best_name = eligible_admins[best_nip].nama_lengkap if best_nip in eligible_admins else "unknown"
+    best_similarity = top1["centroid"] if top1 else 0.0
     similarity_pct = float(round(best_similarity * 100, 1))
 
     # --- Threshold Check ---
-    if best_nip == "unknown" or best_similarity < THRESHOLD:
-        print(f"\n🔒 [UNLOCK] GAGAL — Wajah Admin tidak cocok | Similarity: {similarity_pct}% | Device: {device_sn}")
+    if not match_res["matched"] or best_nip not in eligible_admins:
+        print(
+            f"\n🔒 [UNLOCK] GAGAL ({match_res['reason']}) | Centroid: {similarity_pct}% "
+            f"(Closest: {best_name} / {best_nip}) | Evaluated: {match_res['evaluated']}/{len(eligible_admins)} "
+            f"| Device: {device_sn} (OPD: {device.opd_id})"
+        )
         return jsonify({"unlock": False, "error": "Wajah Admin tidak dikenali atau di bawah batas kemiripan."}), 401
 
     # User sudah dipastikan eligible admin dari query di atas
@@ -1706,6 +1863,13 @@ def _handle_biometric_reregistration(existing_user, target_opd, files, actor_id,
     }), 200
 
 
+def _cleanup_orphan_face_files(person_id):
+    """Hapus folder samples/ dan samples_embedding/ jika insert user baru ke DB gagal."""
+    curr_dir = os.getcwd()
+    for base_folder in ("samples", "samples_embedding"):
+        shutil.rmtree(os.path.join(curr_dir, base_folder, str(person_id)), ignore_errors=True)
+
+
 def _process_registration(person_nip, person_name, files, target_opd_id, source, actor_id=None, role='ASN'):
     """
     Logika inti registrasi wajah. Dipanggil oleh register_web (JWT) dan register_mobile (Device SN).
@@ -1715,9 +1879,9 @@ def _process_registration(person_nip, person_name, files, target_opd_id, source,
       - NON_ASN: Bypass validasi master. NIK (16 digit) disimpan di kolom nip. Tanpa cross-OPD.
     
     3 Kondisi (ASN):
-      A) User Baru → Buat user + embedding + akses OPD
-      B) User Ada, OPD Sama → Tolak (sudah terdaftar)
-      C) User Ada, OPD Beda → Tambah akses lintas instansi (TANPA duplikat user/embedding)
+      A) User Baru -> Buat user + embedding + akses OPD
+      B) User Ada, OPD Sama -> Tolak (sudah terdaftar)
+      C) User Ada, OPD Beda -> Tambah akses lintas instansi (TANPA duplikat user/embedding)
     """
     initial_approval = 'approved' if source in ('web', 'kiosk') else 'pending'
     is_non_asn = (role.upper() == 'NON_ASN')
@@ -1744,22 +1908,34 @@ def _process_registration(person_nip, person_name, files, target_opd_id, source,
         if status != 200:
             return jsonify(result), status
 
-        new_user = UserNonAsn(
-            nik=person_nip,
-            nama_lengkap=person_name,
-            opd_id=target_opd_id,
-            is_face_registered=True,
-            approval_status=initial_approval
-        )
-        db.session.add(new_user)
-
-        if actor_id:
-            catat_audit(
-                actor_id, "REGISTER_NON_ASN", "users_non_asn",
-                f"Mendaftarkan Non-ASN: {person_name} (NIK: {person_nip}) untuk OPD {target_opd.nama_opd} (source: {source})",
-                target_record_id=person_nip
+        try:
+            new_user = UserNonAsn(
+                nik=person_nip,
+                nama_lengkap=person_name,
+                opd_id=target_opd_id,
+                is_face_registered=True,
+                approval_status=initial_approval
             )
-        db.session.commit()
+            db.session.add(new_user)
+
+            if actor_id:
+                catat_audit(
+                    actor_id, "REGISTER_NON_ASN", "users_non_asn",
+                    f"Mendaftarkan Non-ASN: {person_name} (NIK: {person_nip}) untuk OPD {target_opd.nama_opd} (source: {source})",
+                    target_record_id=person_nip,
+                    auto_commit=False
+                )
+            db.session.commit()
+        except IntegrityError as e:
+            db.session.rollback()
+            _cleanup_orphan_face_files(person_nip)
+            print(f"❌ [NON-ASN] IntegrityError saat registrasi NIK {person_nip}: {e}")
+            return jsonify({"error": "Gagal menyimpan data Non-ASN (konflik atau duplikasi data database)."}), 409
+        except Exception as e:
+            db.session.rollback()
+            _cleanup_orphan_face_files(person_nip)
+            print(f"❌ [NON-ASN] Error saat registrasi NIK {person_nip}: {e}")
+            return jsonify({"error": "Terjadi kesalahan saat menyimpan data Non-ASN ke database."}), 500
 
         print(f"   ✅ [NON-ASN] {person_name} (NIK: {person_nip}) → {target_opd.nama_opd}")
         return jsonify({
@@ -1788,31 +1964,44 @@ def _process_registration(person_nip, person_name, files, target_opd_id, source,
         if status != 200:
             return jsonify(result), status
 
-        new_user = UserAsn(
-            nip=person_nip,
-            pin=pegawai.pin,
-            nama_lengkap=person_name,
-            role='asn',
-            opd_id=target_opd_id,
-            is_face_registered=True,
-            approval_status=initial_approval
-        )
-        db.session.add(new_user)
-
-        akses_baru = UserAksesOpd(
-            user_nip=person_nip,
-            opd_id=target_opd_id,
-            approval_status=initial_approval
-        )
-        db.session.add(akses_baru)
-
-        if actor_id:
-            catat_audit(
-                actor_id, "REGISTER_ASN", "users_asn",
-                f"Mendaftarkan wajah ASN baru: {person_name} untuk OPD {target_opd.nama_opd} (source: {source})",
-                target_record_id=person_nip
+        try:
+            new_user = UserAsn(
+                nip=person_nip,
+                pin=pegawai.pin,
+                nama_lengkap=person_name,
+                role='asn',
+                opd_id=target_opd_id,
+                is_face_registered=True,
+                approval_status=initial_approval
             )
-        db.session.commit()
+            db.session.add(new_user)
+            db.session.flush()  # Pastikan row users_asn sudah ter-insert sebelum UserAksesOpd merujuk FK users_asn.nip
+
+            akses_baru = UserAksesOpd(
+                user_nip=new_user.nip,
+                opd_id=target_opd_id,
+                approval_status=initial_approval
+            )
+            db.session.add(akses_baru)
+
+            if actor_id:
+                catat_audit(
+                    actor_id, "REGISTER_ASN", "users_asn",
+                    f"Mendaftarkan wajah ASN baru: {person_name} untuk OPD {target_opd.nama_opd} (source: {source})",
+                    target_record_id=person_nip,
+                    auto_commit=False
+                )
+            db.session.commit()
+        except IntegrityError as e:
+            db.session.rollback()
+            _cleanup_orphan_face_files(person_nip)
+            print(f"❌ [ASN] IntegrityError saat registrasi NIP {person_nip}: {e}")
+            return jsonify({"error": "Gagal menyimpan registrasi ASN karena konflik integritas database."}), 409
+        except Exception as e:
+            db.session.rollback()
+            _cleanup_orphan_face_files(person_nip)
+            print(f"❌ [ASN] Error saat registrasi NIP {person_nip}: {e}")
+            return jsonify({"error": "Terjadi kesalahan saat menyimpan data registrasi ASN ke database."}), 500
 
         msg = f"Registrasi berhasil! {person_name} terdaftar di {target_opd.nama_opd}."
         if initial_approval == 'pending':
@@ -1860,7 +2049,8 @@ def _process_registration(person_nip, person_name, files, target_opd_id, source,
     if actor_id:
         catat_audit(
             actor_id, "CROSS_OPD_REGISTER", "user_akses_opd",
-            f"ASN {person_name} menambahkan akses lintas instansi ke {target_opd.nama_opd} (source: {source})"
+            f"ASN {person_name} menambahkan akses lintas instansi ke {target_opd.nama_opd} (source: {source})",
+            auto_commit=False
         )
     db.session.commit()
 
@@ -1884,8 +2074,8 @@ def register_web(current_user):
     if 'nip' not in request.form or 'name' not in request.form:
         return jsonify({"error": "NIP/NIK dan Nama wajib diisi"}), 400
 
-    person_nip = request.form['nip']
-    person_name = request.form['name']
+    person_nip = request.form['nip'].strip()
+    person_name = request.form['name'].strip()
     role = request.form.get('role', 'ASN').upper()
     files = request.files.getlist('photos')
     target_opd_id = request.form.get('opd_id', type=int) or current_user.opd_id
@@ -1916,11 +2106,11 @@ def register_mobile():
     Keamanan:
       - Validasi device_sn yang sudah terdaftar, verified, dan terikat ke OPD.
       - OPD otomatis diambil dari device.opd_id (hasil binding oleh Admin).
-      - Tidak perlu opd_id dari client → mencegah manipulasi.
+      - Tidak perlu opd_id dari client -> mencegah manipulasi.
       - Status langsung 'approved' karena Admin sudah unlock kiosk.
     """
     # --- Security: Validasi Device SN ---
-    device_sn = request.form.get('device_sn', '')
+    device_sn = request.form.get('device_sn', '').strip()
     if not device_sn:
         return jsonify({"error": "Device SN wajib disertakan."}), 400
 
@@ -1939,8 +2129,8 @@ def register_mobile():
     if 'nip' not in request.form or 'name' not in request.form:
         return jsonify({"error": "NIP/NIK dan Nama wajib diisi."}), 400
 
-    person_nip = request.form['nip']
-    person_name = request.form['name']
+    person_nip = request.form['nip'].strip()
+    person_name = request.form['name'].strip()
     role = request.form.get('role', 'ASN').upper()
     files = request.files.getlist('photos')
 
@@ -2169,13 +2359,97 @@ def get_pending_users(current_user):
     return jsonify(data), 200
 
 # ==========================================
-# 6. PUBLIC OPD LIST (Untuk Flutter Kiosk tanpa Auth)
+# 6. PUBLIC OPD LIST & MASTER OPD HELPERS
 # ==========================================
+_OPD_KATEGORI_VALID = ('OPD_INDUK', 'RSUD', 'PUSKESMAS', 'SEKOLAH')
+
+
+def _opd_order_clauses():
+    return (
+        db.case(
+            (MasterOpd.kategori_unit == 'OPD_INDUK', 0),
+            (MasterOpd.kategori_unit == 'RSUD', 1),
+            (MasterOpd.kategori_unit == 'PUSKESMAS', 2),
+            (MasterOpd.kategori_unit == 'SEKOLAH', 3),
+            else_=4,
+        ),
+        MasterOpd.nama_opd.asc(),
+    )
+
+
+def _parse_opd_geo_fields(data, default_radius=100):
+    """Validasi pasangan koordinat (nullable) dan radius geofencing OPD."""
+    lat_raw = data.get('latitude')
+    lng_raw = data.get('longitude')
+    lat = None
+    lng = None
+    if lat_raw not in (None, ''):
+        try:
+            lat = float(lat_raw)
+        except (TypeError, ValueError):
+            return None, None, None, "Format latitude tidak valid."
+    if lng_raw not in (None, ''):
+        try:
+            lng = float(lng_raw)
+        except (TypeError, ValueError):
+            return None, None, None, "Format longitude tidak valid."
+
+    if (lat is None) != (lng is None):
+        return None, None, None, "Latitude dan Longitude harus diisi berpasangan atau dikosongkan keduanya."
+    if lat is not None and not (-90.0 <= lat <= 90.0):
+        return None, None, None, "Nilai latitude harus di antara -90 dan 90."
+    if lng is not None and not (-180.0 <= lng <= 180.0):
+        return None, None, None, "Nilai longitude harus di antara -180 dan 180."
+
+    rad_raw = data.get('radius_meter', default_radius)
+    if rad_raw in (None, ''):
+        radius = int(default_radius or 100)
+    else:
+        try:
+            radius = int(rad_raw)
+        except (TypeError, ValueError):
+            return None, None, None, "Radius toleransi harus berupa bilangan bulat."
+    if radius < 10 or radius > 50000:
+        return None, None, None, "Radius toleransi harus antara 10 hingga 50.000 meter."
+
+    return lat, lng, radius, None
+
+
+def _serialize_opd(o, parent_names=None, pegawai_counts=None, user_counts=None):
+    kat = getattr(o, 'kategori_unit', None) or 'OPD_INDUK'
+    pid = getattr(o, 'parent_opd_id', None)
+    return {
+        "id": o.id,
+        "nama": o.nama_opd,
+        "kode": o.kode_opd,
+        "nama_opd": o.nama_opd,
+        "kode_opd": o.kode_opd,
+        "alamat_opd": o.alamat_opd,
+        "kategori_unit": kat,
+        "parent_opd_id": pid,
+        "parent_opd_nama": parent_names.get(pid) if (parent_names and pid) else None,
+        "latitude": getattr(o, 'latitude', None),
+        "longitude": getattr(o, 'longitude', None),
+        "radius_meter": getattr(o, 'radius_meter', 100) or 100,
+        "jumlah_pegawai_spot": (pegawai_counts or {}).get(o.id, 0),
+        "jumlah_user_aktif": (user_counts or {}).get(o.id, 0),
+    }
+
+
 @api_blueprint.route('/opd/list', methods=['GET'])
 def public_opd_list():
     """Daftar OPD publik untuk dropdown registrasi di Kiosk App (tanpa JWT)."""
-    opds = MasterOpd.query.all()
-    return jsonify([{"id": o.id, "nama": o.nama_opd, "kode": o.kode_opd} for o in opds]), 200
+    opds = MasterOpd.query.order_by(*_opd_order_clauses()).all()
+    return jsonify([{
+        "id": o.id,
+        "nama": o.nama_opd,
+        "kode": o.kode_opd,
+        "kategori_unit": getattr(o, 'kategori_unit', None) or 'OPD_INDUK',
+        "latitude": getattr(o, 'latitude', None),
+        "longitude": getattr(o, 'longitude', None),
+        "radius_meter": getattr(o, 'radius_meter', 100) or 100,
+    } for o in opds]), 200
+
 
 # ==========================================
 # 6b. MASTER DATA SYSTEM (SUPER ADMIN)
@@ -2188,31 +2462,120 @@ def manage_opd(current_user):
 
         # scope=global: return ALL OPDs (safe fields only) for invitation dropdowns
         if scope == 'global':
-            opds = MasterOpd.query.order_by(MasterOpd.nama_opd).all()
+            opds = MasterOpd.query.order_by(*_opd_order_clauses()).all()
             return jsonify([{
                 "id": o.id,
                 "nama_opd": o.nama_opd,
-                "kode_opd": o.kode_opd
+                "kode_opd": o.kode_opd,
+                "kategori_unit": getattr(o, 'kategori_unit', None) or 'OPD_INDUK',
+                "parent_opd_id": getattr(o, 'parent_opd_id', None),
             } for o in opds]), 200
 
-        # Default: existing RBAC filter
+        kategori_filter = request.args.get('kategori_unit', '').strip().upper()
+        search_q = request.args.get('search', '').strip()
+
         if current_user.role == 'super_admin':
-            opds = MasterOpd.query.all()
+            query = MasterOpd.query
         else:
-            opds = MasterOpd.query.filter_by(id=current_user.opd_id).all()
-        return jsonify([{"id": o.id, "nama": o.nama_opd, "kode": o.kode_opd} for o in opds]), 200
-        
+            query = MasterOpd.query.filter_by(id=current_user.opd_id)
+
+        if kategori_filter in _OPD_KATEGORI_VALID:
+            query = query.filter(MasterOpd.kategori_unit == kategori_filter)
+        if search_q:
+            like_term = f'%{search_q}%'
+            query = query.filter(db.or_(
+                MasterOpd.nama_opd.ilike(like_term),
+                MasterOpd.kode_opd.ilike(like_term),
+                MasterOpd.alamat_opd.ilike(like_term),
+            ))
+
+        opds = query.order_by(*_opd_order_clauses()).all()
+
+        # Pre-agregasi jumlah pegawai & user aktif agar tidak memicu query N+1
+        parent_names = {
+            row[0]: row[1]
+            for row in db.session.query(MasterOpd.id, MasterOpd.nama_opd).all()
+        }
+        pegawai_counts = {
+            row[0]: row[1]
+            for row in db.session.query(DataPegawai.opd_id, db.func.count(DataPegawai.id))
+            .filter(DataPegawai.opd_id.isnot(None))
+            .group_by(DataPegawai.opd_id)
+            .all()
+        }
+        user_counts = {}
+        for oid, cnt in (
+            db.session.query(UserAsn.opd_id, db.func.count(UserAsn.id))
+            .filter(UserAsn.opd_id.isnot(None))
+            .group_by(UserAsn.opd_id)
+            .all()
+        ):
+            user_counts[oid] = user_counts.get(oid, 0) + cnt
+        for oid, cnt in (
+            db.session.query(UserNonAsn.opd_id, db.func.count(UserNonAsn.id))
+            .filter(UserNonAsn.opd_id.isnot(None))
+            .group_by(UserNonAsn.opd_id)
+            .all()
+        ):
+            user_counts[oid] = user_counts.get(oid, 0) + cnt
+
+        return jsonify([
+            _serialize_opd(o, parent_names=parent_names, pegawai_counts=pegawai_counts, user_counts=user_counts)
+            for o in opds
+        ]), 200
+
     if request.method == 'POST':
-        if current_user.role != 'super_admin': return jsonify({"message": "Akses Ditolak"}), 403
-        data = request.get_json()
+        if current_user.role != 'super_admin':
+            return jsonify({"message": "Akses Ditolak"}), 403
+        data = request.get_json() or {}
+        nama_opd = str(data.get('nama_opd') or '').strip()
+        kode_opd = str(data.get('kode_opd') or '').strip()
+        if not nama_opd or not kode_opd:
+            return jsonify({"error": "Nama OPD dan Kode OPD wajib diisi."}), 400
+        if MasterOpd.query.filter_by(kode_opd=kode_opd).first():
+            return jsonify({"error": f"Kode OPD '{kode_opd}' sudah digunakan."}), 409
+
+        kategori_unit = str(data.get('kategori_unit') or 'OPD_INDUK').strip().upper()
+        if kategori_unit not in _OPD_KATEGORI_VALID:
+            return jsonify({"error": f"Kategori unit harus salah satu dari {', '.join(_OPD_KATEGORI_VALID)}."}), 400
+
+        parent_opd_id = data.get('parent_opd_id')
+        if parent_opd_id in (None, ''):
+            parent_opd_id = None
+        else:
+            try:
+                parent_opd_id = int(parent_opd_id)
+            except (TypeError, ValueError):
+                return jsonify({"error": "parent_opd_id tidak valid."}), 400
+            if not MasterOpd.query.get(parent_opd_id):
+                return jsonify({"error": "OPD Induk pembina tidak ditemukan."}), 404
+
+        lat, lng, radius, geo_err = _parse_opd_geo_fields(data, default_radius=100)
+        if geo_err:
+            return jsonify({"error": geo_err}), 400
+
         try:
-            new_opd = MasterOpd(nama_opd=data['nama_opd'], kode_opd=data['kode_opd'])
+            new_opd = MasterOpd(
+                nama_opd=nama_opd,
+                kode_opd=kode_opd,
+                alamat_opd=(data.get('alamat_opd') or '').strip() or None,
+                kategori_unit=kategori_unit,
+                parent_opd_id=parent_opd_id,
+                latitude=lat,
+                longitude=lng,
+                radius_meter=radius,
+            )
             db.session.add(new_opd)
-            db.session.flush()  # Flush agar PostgreSQL SERIAL id terisi sebelum audit
-            
-            catat_audit(current_user.id, "ADD_OPD", "master_opd", 
-                        f"Menambah OPD: {data['nama_opd']}",
-                        target_record_id=str(new_opd.id), auto_commit=False)
+            db.session.flush()
+
+            catat_audit(
+                current_user.id,
+                "ADD_OPD",
+                "master_opd",
+                f"Menambah unit {kategori_unit}: {nama_opd} ({kode_opd})",
+                target_record_id=str(new_opd.id),
+                auto_commit=False,
+            )
             db.session.commit()
             return jsonify({"message": "OPD berhasil ditambahkan!", "id": new_opd.id}), 201
         except Exception as e:
@@ -2456,11 +2819,14 @@ def bind_device(current_user):
     device.fw_version = data.get('fw_version', device.fw_version)
     device.timezone = data.get('timezone', device.timezone or 'Asia/Jakarta')
 
-    # --- Crucial Binding: Link device → OPD admin ---
+    # --- Crucial Binding: Link device -> OPD admin ---
     device.opd_id = current_user.opd_id
     device.registered_by = current_user.id
     device.verified = True
     device.last_activity = get_wib_time()
+
+    if is_new:
+        db.session.flush()  # Pastikan devices.sn ter-insert sebelum sn_mesin dan user_admin merujuk FK devices.sn
 
     # --- Upsert pemetaan sn_mesin ---
     mapping = SnMesin.query.get(device_sn)
@@ -2471,7 +2837,7 @@ def bind_device(current_user):
         mapping.opd_id = current_user.opd_id
     mapping.nama_lokasi = data.get('nama_lokasi', mapping.nama_lokasi or '-')
 
-    # --- Upsert user_admin: Link admin ↔ device (1-to-N) ---
+    # --- Upsert user_admin: Link admin <-> device (1-to-N) ---
     admin_record = UserAdmin.query.filter_by(
         user_id=current_user.id,
         bound_device_sn=device_sn
@@ -2486,7 +2852,7 @@ def bind_device(current_user):
     # --- Audit Trail ---
     opd_name = current_user.opd.nama_opd if current_user.opd else f"OPD ID {current_user.opd_id}"
     action_detail = f"{'Registrasi baru' if is_new else 'Re-bind'} device SN {device_sn} ke {opd_name} oleh {current_user.nama_lengkap}"
-    catat_audit(current_user.id, "BIND_DEVICE", "devices", action_detail, target_record_id=device_sn)
+    catat_audit(current_user.id, "BIND_DEVICE", "devices", action_detail, target_record_id=device_sn, auto_commit=False)
 
     db.session.commit()
 
@@ -2557,35 +2923,103 @@ def manage_opd_detail(current_user, id):
         return jsonify({"error": "OPD tidak ditemukan."}), 404
 
     if request.method == 'PUT':
-        data = request.get_json()
-        old_name = opd.nama_opd
-        opd.nama_opd = data.get('nama_opd', opd.nama_opd)
-        opd.kode_opd = data.get('kode_opd', opd.kode_opd)
-        if data.get('alamat_opd') is not None:
-            opd.alamat_opd = data['alamat_opd']
-        
-        catat_audit(current_user.id, "UPDATE_OPD", "master_opd",
-                    f"Mengubah OPD '{old_name}' menjadi '{opd.nama_opd}' (Kode: {opd.kode_opd})",
-                    target_record_id=str(id))
-        db.session.commit()
-        return jsonify({"message": f"OPD '{opd.nama_opd}' berhasil diperbarui!"}), 200
+        data = request.get_json() or {}
+        nama_opd = str(data.get('nama_opd', opd.nama_opd) or '').strip()
+        kode_opd = str(data.get('kode_opd', opd.kode_opd) or '').strip()
+        if not nama_opd or not kode_opd:
+            return jsonify({"error": "Nama OPD dan Kode OPD wajib diisi."}), 400
+
+        dup = MasterOpd.query.filter(MasterOpd.kode_opd == kode_opd, MasterOpd.id != id).first()
+        if dup:
+            return jsonify({"error": f"Kode OPD '{kode_opd}' sudah digunakan oleh unit lain."}), 409
+
+        kategori_unit = str(data.get('kategori_unit', opd.kategori_unit or 'OPD_INDUK')).strip().upper()
+        if kategori_unit not in _OPD_KATEGORI_VALID:
+            return jsonify({"error": f"Kategori unit harus salah satu dari {', '.join(_OPD_KATEGORI_VALID)}."}), 400
+
+        parent_opd_id = opd.parent_opd_id
+        if 'parent_opd_id' in data:
+            raw_pid = data.get('parent_opd_id')
+            if raw_pid in (None, ''):
+                parent_opd_id = None
+            else:
+                try:
+                    parent_opd_id = int(raw_pid)
+                except (TypeError, ValueError):
+                    return jsonify({"error": "parent_opd_id tidak valid."}), 400
+                if parent_opd_id == id:
+                    return jsonify({"error": "OPD tidak dapat menjadi induk bagi dirinya sendiri."}), 400
+                if not MasterOpd.query.get(parent_opd_id):
+                    return jsonify({"error": "OPD Induk pembina tidak ditemukan."}), 404
+
+        geo_payload = {
+            'latitude': data['latitude'] if 'latitude' in data else opd.latitude,
+            'longitude': data['longitude'] if 'longitude' in data else opd.longitude,
+            'radius_meter': data['radius_meter'] if 'radius_meter' in data else (opd.radius_meter or 100),
+        }
+        lat, lng, radius, geo_err = _parse_opd_geo_fields(geo_payload, default_radius=opd.radius_meter or 100)
+        if geo_err:
+            return jsonify({"error": geo_err}), 400
+
+        try:
+            old_name = opd.nama_opd
+            opd.nama_opd = nama_opd
+            opd.kode_opd = kode_opd
+            opd.kategori_unit = kategori_unit
+            opd.parent_opd_id = parent_opd_id
+            opd.latitude = lat
+            opd.longitude = lng
+            opd.radius_meter = radius
+            if 'alamat_opd' in data:
+                opd.alamat_opd = (data.get('alamat_opd') or '').strip() or None
+
+            catat_audit(
+                current_user.id,
+                "UPDATE_OPD",
+                "master_opd",
+                f"Mengubah OPD '{old_name}' menjadi '{opd.nama_opd}' (Kode: {opd.kode_opd})",
+                target_record_id=str(id),
+                auto_commit=False,
+            )
+            db.session.commit()
+            return jsonify({"message": f"OPD '{opd.nama_opd}' berhasil diperbarui!"}), 200
+        except Exception as e:
+            db.session.rollback()
+            return jsonify({"error": f"Gagal memperbarui OPD: {str(e)}"}), 500
 
     if request.method == 'DELETE':
-        # Cek apakah masih ada user (ASN maupun Non-ASN) yang terhubung ke OPD ini
         user_count = UserAsn.query.filter_by(opd_id=id).count() + UserNonAsn.query.filter_by(opd_id=id).count()
         if user_count > 0:
             return jsonify({"error": f"Tidak bisa menghapus OPD ini karena masih memiliki {user_count} user terdaftar."}), 400
 
-        # Cek apakah ada mesin yang terhubung
+        pegawai_count = DataPegawai.query.filter_by(opd_id=id).count()
+        if pegawai_count > 0:
+            return jsonify({"error": f"Tidak bisa menghapus OPD ini karena masih terhubung ke {pegawai_count} data pegawai SPOT."}), 400
+
         mesin_count = SnMesin.query.filter_by(opd_id=id).count()
         if mesin_count > 0:
             return jsonify({"error": f"Tidak bisa menghapus OPD ini karena masih memiliki {mesin_count} perangkat terdaftar."}), 400
 
-        nama_opd = opd.nama_opd
-        db.session.delete(opd)
-        catat_audit(current_user.id, "DELETE_OPD", "master_opd",
-                    f"Menghapus OPD: {nama_opd}", target_record_id=str(id))
-        return jsonify({"message": f"OPD '{nama_opd}' berhasil dihapus!"}), 200
+        child_count = MasterOpd.query.filter_by(parent_opd_id=id).count()
+        if child_count > 0:
+            return jsonify({"error": f"Tidak bisa menghapus OPD ini karena menjadi pembina bagi {child_count} unit lain."}), 400
+
+        try:
+            nama_opd = opd.nama_opd
+            db.session.delete(opd)
+            catat_audit(
+                current_user.id,
+                "DELETE_OPD",
+                "master_opd",
+                f"Menghapus OPD: {nama_opd}",
+                target_record_id=str(id),
+                auto_commit=False,
+            )
+            db.session.commit()
+            return jsonify({"message": f"OPD '{nama_opd}' berhasil dihapus!"}), 200
+        except Exception as e:
+            db.session.rollback()
+            return jsonify({"error": f"Gagal menghapus OPD: {str(e)}"}), 500
 
 # ==========================================
 # 9. CRUD ADMIN OPD (Update & Delete)
@@ -2803,7 +3237,7 @@ def get_audit_logs(current_user):
 @api_blueprint.route('/kegiatan', methods=['POST'])
 @token_required
 def create_kegiatan(current_user):
-    """Buat kegiatan baru dengan undangan per-OPD."""
+    """Buat kegiatan baru dengan undangan per-OPD dan pemastian OPD pembuat."""
     if current_user.role not in ('admin_opd', 'super_admin'):
         return jsonify({"error": "Akses Ditolak."}), 403
     try:
@@ -2824,7 +3258,7 @@ def create_kegiatan(current_user):
         if tgl_selesai < tgl_mulai:
             return jsonify({"error": "tanggal_selesai tidak boleh sebelum tanggal_mulai."}), 400
 
-        is_global = bool(data.get('is_global', False))
+        is_global = bool(data.get('is_global', False)) if current_user.role == 'super_admin' else False
         target_opd_id = None if current_user.role == 'super_admin' else current_user.opd_id
 
         jam_mulai, jam_selesai = None, None
@@ -2834,12 +3268,25 @@ def create_kegiatan(current_user):
         if data.get('jam_selesai'):
             try: jam_selesai = datetime.strptime(data['jam_selesai'], '%H:%M').time()
             except ValueError: return jsonify({"error": "Format jam_selesai harus HH:MM."}), 400
+        if jam_mulai and jam_selesai and jam_selesai <= jam_mulai:
+            return jsonify({"error": "Jam selesai harus lebih besar dari jam mulai."}), 400
+
+        invited_set = set()
+        if not is_global:
+            raw_ids = data.get('invited_opd_ids') or []
+            for oid in raw_ids:
+                if oid is not None and str(oid).strip() != '':
+                    invited_set.add(int(oid))
+            if target_opd_id is not None:
+                invited_set.add(int(target_opd_id))
+            if not invited_set:
+                return jsonify({"error": "Pilih minimal satu instansi OPD yang diundang."}), 400
 
         lat = data.get('latitude_target')
         lng = data.get('longitude_target')
 
         kegiatan = JadwalKegiatan(
-            nama_kegiatan=data['nama_kegiatan'], keterangan=data.get('keterangan', ''),
+            nama_kegiatan=str(data['nama_kegiatan']).strip(), keterangan=data.get('keterangan', ''),
             alamat_lokasi=data.get('alamat_lokasi', ''),
             latitude_target=float(lat) if lat else None,
             longitude_target=float(lng) if lng else None,
@@ -2851,16 +3298,14 @@ def create_kegiatan(current_user):
         db.session.add(kegiatan)
         db.session.flush()
 
-        invited_opd_ids = data.get('invited_opd_ids', [])
-        if not is_global and invited_opd_ids:
-            for oid in invited_opd_ids:
-                db.session.add(UndanganKegiatan(kegiatan_id=kegiatan.id, opd_id=int(oid)))
-        db.session.commit()
+        for oid in sorted(invited_set):
+            db.session.add(UndanganKegiatan(kegiatan_id=kegiatan.id, opd_id=oid))
 
-        jumlah_opd = UndanganKegiatan.query.filter_by(kegiatan_id=kegiatan.id).count()
+        jumlah_opd = len(invited_set)
         catat_audit(current_user.id, 'CREATE_KEGIATAN', 'jadwal_kegiatan',
             f"Membuat kegiatan '{kegiatan.nama_kegiatan}' ({'GLOBAL' if is_global else 'INTERNAL'}) undangan {jumlah_opd} OPD",
-            target_record_id=str(kegiatan.id))
+            target_record_id=str(kegiatan.id), auto_commit=False)
+        db.session.commit()
 
         return jsonify({"message": "Jadwal kegiatan berhasil dibuat.", "kegiatan_id": kegiatan.id,
             "is_global": is_global, "jumlah_opd_diundang": jumlah_opd}), 201
@@ -2891,7 +3336,33 @@ def get_kegiatan(current_user):
     result = []
     for k in kegiatan_list:
         invited_opds = [{"id": u.opd_id, "nama_opd": u.opd.nama_opd if u.opd else "?"} for u in k.undangan_opd]
-        hadir_count = PresensiKegiatan.query.filter_by(kegiatan_id=k.id).count()
+        opd_pembuat_nama = (
+            k.opd.nama_opd
+            if k.opd
+            else ("Pemerintah Daerah (Global)" if k.is_global else "Super Admin")
+        )
+        is_owner = (current_user.role == 'super_admin') or (
+            not k.is_global and k.opd_id is not None and k.opd_id == current_user.opd_id
+        )
+        can_manage = bool(is_owner)
+
+        if can_manage:
+            hadir_count = PresensiKegiatan.query.filter_by(kegiatan_id=k.id).count()
+        else:
+            hadir_count = (
+                db.session.query(PresensiKegiatan.id)
+                .outerjoin(UserAsn, UserAsn.nip == PresensiKegiatan.nip)
+                .outerjoin(UserNonAsn, UserNonAsn.nik == PresensiKegiatan.nip)
+                .filter(
+                    PresensiKegiatan.kegiatan_id == k.id,
+                    or_(
+                        UserAsn.opd_id == current_user.opd_id,
+                        UserNonAsn.opd_id == current_user.opd_id,
+                    ),
+                )
+                .count()
+            )
+
         result.append({
             "id": k.id, "nama_kegiatan": k.nama_kegiatan, "keterangan": k.keterangan,
             "alamat_lokasi": k.alamat_lokasi, "latitude_target": k.latitude_target,
@@ -2901,11 +3372,127 @@ def get_kegiatan(current_user):
             "jam_mulai": k.jam_mulai.strftime('%H:%M') if k.jam_mulai else None,
             "jam_selesai": k.jam_selesai.strftime('%H:%M') if k.jam_selesai else None,
             "is_global": k.is_global, "opd_id": k.opd_id,
+            "opd_pembuat_nama": opd_pembuat_nama,
+            "is_owner": is_owner,
+            "can_manage": can_manage,
             "invited_opds": invited_opds, "jumlah_opd_diundang": len(invited_opds),
             "jumlah_hadir": hadir_count,
             "created_at": k.created_at.strftime('%Y-%m-%d %H:%M:%S') if k.created_at else None,
         })
     return jsonify({"data": result}), 200
+
+
+@api_blueprint.route('/kegiatan/<int:id>', methods=['PUT'])
+@token_required
+def update_kegiatan(current_user, id):
+    """Perbarui jadwal kegiatan dan daftar undangan OPD (khusus pemilik atau Super Admin)."""
+    if current_user.role not in ('admin_opd', 'super_admin'):
+        return jsonify({"error": "Akses Ditolak."}), 403
+    try:
+        kegiatan = JadwalKegiatan.query.get(id)
+        if not kegiatan:
+            return jsonify({"error": "Kegiatan tidak ditemukan."}), 404
+
+        if current_user.role == 'admin_opd':
+            if kegiatan.is_global:
+                return jsonify({"error": "Kegiatan Global hanya bisa diubah oleh Super Admin."}), 403
+            if kegiatan.opd_id != current_user.opd_id:
+                return jsonify({"error": "Anda tidak memiliki izin mengubah kegiatan milik OPD lain."}), 403
+
+        data = request.get_json()
+        if not data:
+            return jsonify({"error": "Payload JSON wajib diisi."}), 400
+
+        nama_kegiatan = str(data.get('nama_kegiatan') or '').strip()
+        if not nama_kegiatan:
+            return jsonify({"error": "Nama kegiatan wajib diisi."}), 400
+
+        if not data.get('tanggal_mulai') or not data.get('tanggal_selesai'):
+            return jsonify({"error": "tanggal_mulai dan tanggal_selesai wajib diisi."}), 400
+
+        try:
+            tgl_mulai = datetime.strptime(data['tanggal_mulai'], '%Y-%m-%d').date()
+            tgl_selesai = datetime.strptime(data['tanggal_selesai'], '%Y-%m-%d').date()
+        except ValueError:
+            return jsonify({"error": "Format tanggal harus YYYY-MM-DD."}), 400
+        if tgl_selesai < tgl_mulai:
+            return jsonify({"error": "tanggal_selesai tidak boleh sebelum tanggal_mulai."}), 400
+
+        jam_mulai, jam_selesai = None, None
+        if data.get('jam_mulai'):
+            try:
+                jam_mulai = datetime.strptime(data['jam_mulai'], '%H:%M').time()
+            except ValueError:
+                return jsonify({"error": "Format jam_mulai harus HH:MM."}), 400
+        if data.get('jam_selesai'):
+            try:
+                jam_selesai = datetime.strptime(data['jam_selesai'], '%H:%M').time()
+            except ValueError:
+                return jsonify({"error": "Format jam_selesai harus HH:MM."}), 400
+        if jam_mulai and jam_selesai and jam_selesai <= jam_mulai:
+            return jsonify({"error": "Jam selesai harus lebih besar dari jam mulai."}), 400
+
+        is_global = bool(data.get('is_global', kegiatan.is_global)) if current_user.role == 'super_admin' else False
+
+        invited_set = set()
+        if not is_global:
+            raw_ids = data.get('invited_opd_ids') or []
+            for oid in raw_ids:
+                if oid is not None and str(oid).strip() != '':
+                    invited_set.add(int(oid))
+            if kegiatan.opd_id is not None:
+                invited_set.add(int(kegiatan.opd_id))
+            if not invited_set:
+                return jsonify({"error": "Pilih minimal satu instansi OPD yang diundang."}), 400
+
+        lat = data.get('latitude_target')
+        lng = data.get('longitude_target')
+        raw_radius = data.get('radius_toleransi', kegiatan.radius_toleransi or 100)
+        try:
+            radius_toleransi = int(raw_radius)
+        except (TypeError, ValueError):
+            return jsonify({"error": "Radius toleransi harus berupa angka."}), 400
+        if radius_toleransi < 10:
+            return jsonify({"error": "Radius toleransi minimal 10 meter."}), 400
+
+        kegiatan.nama_kegiatan = nama_kegiatan
+        kegiatan.keterangan = data.get('keterangan', '')
+        kegiatan.alamat_lokasi = data.get('alamat_lokasi', '')
+        kegiatan.latitude_target = float(lat) if lat not in (None, '') else None
+        kegiatan.longitude_target = float(lng) if lng not in (None, '') else None
+        kegiatan.radius_toleransi = radius_toleransi
+        kegiatan.tanggal_mulai = tgl_mulai
+        kegiatan.tanggal_selesai = tgl_selesai
+        kegiatan.jam_mulai = jam_mulai
+        kegiatan.jam_selesai = jam_selesai
+        kegiatan.is_global = is_global
+
+        UndanganKegiatan.query.filter_by(kegiatan_id=kegiatan.id).delete(synchronize_session=False)
+        db.session.flush()
+        for oid in sorted(invited_set):
+            db.session.add(UndanganKegiatan(kegiatan_id=kegiatan.id, opd_id=oid))
+
+        jumlah_opd = len(invited_set)
+        catat_audit(
+            current_user.id,
+            'UPDATE_KEGIATAN',
+            'jadwal_kegiatan',
+            f"Mengubah kegiatan '{kegiatan.nama_kegiatan}' ({'GLOBAL' if is_global else 'INTERNAL'}) undangan {jumlah_opd} OPD",
+            target_record_id=str(kegiatan.id),
+            auto_commit=False,
+        )
+        db.session.commit()
+
+        return jsonify({
+            "message": "Jadwal kegiatan berhasil diperbarui.",
+            "kegiatan_id": kegiatan.id,
+            "is_global": is_global,
+            "jumlah_opd_diundang": jumlah_opd,
+        }), 200
+    except Exception as e:
+        db.session.rollback()
+        print(f"\u274c [UPDATE_KEGIATAN] Error: {e}")
+        return jsonify({"error": f"Gagal memperbarui kegiatan: {str(e)}"}), 500
 
 
 @api_blueprint.route('/kegiatan/<int:id>', methods=['DELETE'])
@@ -2925,9 +3512,9 @@ def delete_kegiatan(current_user, id):
                 return jsonify({"error": "Kegiatan ini bukan milik OPD Anda."}), 403
         nama = kegiatan.nama_kegiatan
         db.session.delete(kegiatan)
-        db.session.commit()
         catat_audit(current_user.id, 'DELETE_KEGIATAN', 'jadwal_kegiatan',
-            f"Menghapus kegiatan '{nama}'", target_record_id=str(id))
+            f"Menghapus kegiatan '{nama}'", target_record_id=str(id), auto_commit=False)
+        db.session.commit()
         return jsonify({"message": f"Kegiatan '{nama}' berhasil dihapus."}), 200
     except Exception as e:
         db.session.rollback()
@@ -2936,30 +3523,91 @@ def delete_kegiatan(current_user, id):
 
 @api_blueprint.route('/kegiatan/active', methods=['GET'])
 def get_active_kegiatan():
-    """Kegiatan aktif hari ini — untuk dropdown kiosk Flutter. No auth."""
+    """Kegiatan aktif hari ini - difilter berdasarkan OPD device kiosk (bila device_sn dikirim)."""
     from models import get_wib_time
+    from sqlalchemy import or_
+
     now = get_wib_time()
     today, ct = now.date(), now.time()
-    all_active = JadwalKegiatan.query.filter(
-        JadwalKegiatan.tanggal_mulai <= today, JadwalKegiatan.tanggal_selesai >= today
-    ).order_by(JadwalKegiatan.jam_mulai.asc()).all()
+
+    device_sn = request.args.get('device_sn', '').strip()
+    device_opd_id = None
+    query = JadwalKegiatan.query.filter(
+        JadwalKegiatan.tanggal_mulai <= today,
+        JadwalKegiatan.tanggal_selesai >= today,
+    )
+
+    if device_sn:
+        device = Device.query.get(device_sn)
+        if not device or not device.verified or device.opd_id is None:
+            return jsonify({
+                "error": "DeviceUnbound",
+                "message": "Perangkat belum terikat ke instansi atau sudah diputus."
+            }), 403
+        device_opd_id = device.opd_id
+        invited_ids = [
+            u.kegiatan_id for u in UndanganKegiatan.query.filter_by(opd_id=device_opd_id).all()
+        ]
+        conditions = [
+            JadwalKegiatan.is_global == True,
+            JadwalKegiatan.opd_id == device_opd_id,
+        ]
+        if invited_ids:
+            conditions.append(JadwalKegiatan.id.in_(invited_ids))
+        query = query.filter(or_(*conditions))
+
+    all_today = query.order_by(JadwalKegiatan.jam_mulai.asc(), JadwalKegiatan.id.asc()).all()
     result = []
-    for k in all_active:
-        if k.jam_mulai and ct < k.jam_mulai: continue
-        if k.jam_selesai and ct > k.jam_selesai: continue
-        result.append({"id": k.id, "nama_kegiatan": k.nama_kegiatan,
-            "alamat_lokasi": k.alamat_lokasi, "is_global": k.is_global,
+    for k in all_today:
+        if k.jam_mulai and ct < k.jam_mulai:
+            status_waktu = "BELUM_MULAI"
+            is_open_now = False
+        elif k.jam_selesai and ct > k.jam_selesai:
+            status_waktu = "SELESAI"
+            is_open_now = False
+        else:
+            status_waktu = "BERLANGSUNG"
+            is_open_now = True
+
+        result.append({
+            "id": k.id,
+            "nama_kegiatan": k.nama_kegiatan,
+            "keterangan": k.keterangan,
+            "alamat_lokasi": k.alamat_lokasi,
+            "is_global": k.is_global,
+            "opd_id": k.opd_id,
+            "tanggal_mulai": k.tanggal_mulai.strftime('%Y-%m-%d'),
+            "tanggal_selesai": k.tanggal_selesai.strftime('%Y-%m-%d'),
             "jam_mulai": k.jam_mulai.strftime('%H:%M') if k.jam_mulai else None,
-            "jam_selesai": k.jam_selesai.strftime('%H:%M') if k.jam_selesai else None})
-    return jsonify({"data": result}), 200
+            "jam_selesai": k.jam_selesai.strftime('%H:%M') if k.jam_selesai else None,
+            "status_waktu": status_waktu,
+            "is_open_now": is_open_now,
+        })
+
+    priority_map = {"BERLANGSUNG": 0, "BELUM_MULAI": 1, "SELESAI": 2}
+    result.sort(key=lambda item: (priority_map.get(item["status_waktu"], 9), item["jam_mulai"] or "", item["id"]))
+
+    return jsonify({
+        "server_date": today.strftime('%Y-%m-%d'),
+        "server_time": now.strftime('%H:%M:%S'),
+        "device_opd_id": device_opd_id,
+        "data": result,
+    }), 200
 
 
 @api_blueprint.route('/predict/kegiatan', methods=['POST'])
 def predict_kegiatan():
-    """Presensi kegiatan via face scan + OPD validation + duplicate check."""
+    """Presensi kegiatan via face scan + validasi device/OPD + duplicate check."""
     if 'photo' not in request.files:
         return jsonify({"error": "Image file is required"}), 400
     device_klien_sn = request.form.get("device_sn", "WEB_APP_01")
+    device = Device.query.get(device_klien_sn)
+    if not device or not device.verified or device.opd_id is None:
+        return jsonify({
+            "error": "DeviceUnbound",
+            "message": "Perangkat telah diputus aksesnya oleh server. Silakan aktivasi ulang."
+        }), 403
+
     kegiatan_id = request.form.get("kegiatan_id", type=int)
     if not kegiatan_id:
         return jsonify({"error": "kegiatan_id wajib diisi."}), 400
@@ -2985,25 +3633,59 @@ def predict_kegiatan():
     temp_filename = f"{uuid4().hex}.jpg"
     image_path = os.path.join(TEMP_DIR, temp_filename)
     photo.save(image_path)
-    test_embedding, test_candidates = get_embeddings(image_path)
+    try:
+        test_embedding = get_embedding(image_path, allow_fallback=False)
+    finally:
+        try:
+            if os.path.exists(image_path):
+                os.remove(image_path)
+        except Exception:
+            pass
+
     if test_embedding is None:
-        return jsonify({"error": "Gagal mendeteksi wajah."}), 500
+        return jsonify({
+            "error": "NO_FACE_DETECTED",
+            "message": "Wajah tidak terdeteksi dengan jelas."
+        }), 400
 
-    best_nip, best_name, best_similarity = "unknown", "unknown", 0.0
-    for folder_name in os.listdir(EMBEDDINGS_DIR):
-        pkl_path = os.path.join(EMBEDDINGS_DIR, folder_name, f"{folder_name}.pkl")
-        txt_path = os.path.join(EMBEDDINGS_DIR, folder_name, f"{folder_name}.txt")
-        if not os.path.exists(pkl_path) or not os.path.exists(txt_path): continue
-        with open(pkl_path, "rb") as f:
-            known_embeddings = pickle.load(f)
-        similarity = compare_faces(test_embedding, known_embeddings, THRESHOLD, test_candidates)
-        if similarity > best_similarity:
-            best_similarity = similarity
-            best_nip, best_name = read_txt(txt_path)
+    # Isolasi kandidat: hanya pegawai aktif di database (dan OPD terundang bila tidak global)
+    if kegiatan.is_global:
+        candidate_ids = {
+            u.nip for u in UserAsn.query.filter_by(approval_status='approved').all() if u.nip
+        } | {
+            na.nik for na in UserNonAsn.query.filter_by(approval_status='approved').all() if na.nik
+        }
+    else:
+        invited = {u.opd_id for u in UndanganKegiatan.query.filter_by(kegiatan_id=kegiatan_id).all()}
+        if kegiatan.opd_id:
+            invited.add(kegiatan.opd_id)
+        candidate_ids = set()
+        for oid in invited:
+            candidate_ids.update(_get_opd_candidate_ids(oid))
 
-    if best_nip == "unknown" or best_similarity < THRESHOLD:
+    match_res = _match_face_multi_gate(
+        test_embedding,
+        candidate_ids=candidate_ids,
+        centroid_threshold=THRESHOLD,
+        mean_threshold=FACE_MEAN_THRESHOLD,
+        margin_gap=FACE_MARGIN_GAP,
+        require_margin=True,
+    )
+    top1 = match_res["top1"]
+    top2 = match_res["top2"]
+    best_nip = top1["nip"] if top1 else "unknown"
+    best_name = top1["name"] if top1 else "unknown"
+    best_similarity = top1["centroid"] if top1 else 0.0
+
+    if not match_res["matched"] or best_nip == "unknown":
         pct = float(round(best_similarity * 100, 1))
-        print(f"\n\U0001f534 [KEGIATAN] UNKNOWN FACE | Similarity: {pct}%")
+        mean_pct = float(round(top1["mean"] * 100, 1)) if top1 else 0.0
+        gap_pct = float(round(match_res["margin_gap"] * 100, 1))
+        print(f"\n\U0001f534 [KEGIATAN] UNKNOWN FACE ({match_res['reason']}) | Centroid: {pct}% | Mean: {mean_pct}% | Gap: {gap_pct}% | Evaluated: {match_res['evaluated']}")
+        if top1:
+            print(f"   ↳ Top1: {top1['name']} ({top1['nip']})")
+        if top2:
+            print(f"   ↳ Top2: {top2['name']} ({top2['nip']})")
         return jsonify({"error": "UNKNOWN_FACE", "message": "Wajah tidak dikenali."}), 401
 
     similarity_pct = float(round(best_similarity * 100, 1))
@@ -3011,10 +3693,24 @@ def predict_kegiatan():
     if not user:
         return jsonify({"error": "User tidak ditemukan."}), 404
 
-    # OPD Validation
+    if user.approval_status == 'pending':
+        return jsonify({"error": "Akun Anda sedang menunggu persetujuan Admin."}), 403
+    if user.approval_status == 'rejected':
+        return jsonify({"error": "Registrasi Anda telah ditolak oleh Admin."}), 403
+
+    # OPD Validation (sertakan OPD pembuat kegiatan)
     if not kegiatan.is_global:
-        invited = [u.opd_id for u in UndanganKegiatan.query.filter_by(kegiatan_id=kegiatan_id).all()]
-        if user.opd_id not in invited:
+        invited = {u.opd_id for u in UndanganKegiatan.query.filter_by(kegiatan_id=kegiatan_id).all()}
+        if kegiatan.opd_id:
+            invited.add(kegiatan.opd_id)
+        user_invited = user.opd_id in invited
+        if (not user_invited) and (not isinstance(user, UserNonAsn)):
+            user_invited = UserAksesOpd.query.filter(
+                UserAksesOpd.user_nip == user.nip,
+                UserAksesOpd.opd_id.in_(list(invited)),
+                UserAksesOpd.approval_status == 'approved'
+            ).first() is not None
+        if not user_invited:
             opd_name = user.opd.nama_opd if user.opd else "?"
             print(f"\n\U0001f7e1 [KEGIATAN] OPD DITOLAK: {best_name} ({opd_name})")
             return jsonify({"error": "OPD_NOT_INVITED",
@@ -3023,11 +3719,16 @@ def predict_kegiatan():
     # Duplicate check
     existing = PresensiKegiatan.query.filter_by(kegiatan_id=kegiatan_id, nip=best_nip).first()
     if existing:
-        print(f"\n\U0001f7e1 [KEGIATAN] DUPLIKAT: {best_name}")
-        return jsonify({"nip": best_nip, "name": best_name,
-            "status": "Anda sudah tercatat hadir pada kegiatan ini.",
-            "is_duplicate": True, "kegiatan": kegiatan.nama_kegiatan,
-            "waktu": existing.waktu_scan.strftime("%H:%M:%S")}), 200
+        waktu_dup = existing.waktu_scan.strftime("%H:%M:%S")
+        print(f"\n\U0001f7e1 [KEGIATAN] DUPLIKAT: {user.nama_lengkap}")
+        return jsonify({
+            "nip": best_nip,
+            "name": user.nama_lengkap,
+            "status": f"{user.nama_lengkap} sudah tercatat hadir pada kegiatan ini.",
+            "is_duplicate": True,
+            "kegiatan": kegiatan.nama_kegiatan,
+            "waktu": waktu_dup,
+        }), 200
 
     # Insert
     lat_scan = request.form.get('latitude_scan', type=float)
@@ -3037,8 +3738,8 @@ def predict_kegiatan():
         latitude_scan=lat_scan, longitude_scan=lng_scan)
     db.session.add(new_record)
     db.session.commit()
-    print(f"\n\U0001f7e2 [KEGIATAN] HADIR: {best_name} | {similarity_pct}% | {kegiatan.nama_kegiatan}")
-    return jsonify({"nip": best_nip, "name": best_name,
+    print(f"\n\U0001f7e2 [KEGIATAN] HADIR: {user.nama_lengkap} | {similarity_pct}% | {kegiatan.nama_kegiatan}")
+    return jsonify({"nip": best_nip, "name": user.nama_lengkap,
         "status": "Kehadiran Kegiatan Berhasil", "kegiatan": kegiatan.nama_kegiatan,
         "waktu": now.strftime("%H:%M:%S"), "is_duplicate": False}), 200
 
@@ -3046,41 +3747,202 @@ def predict_kegiatan():
 @api_blueprint.route('/report/kegiatan', methods=['GET'])
 @token_required
 def report_kegiatan(current_user):
-    """Laporan presensi kegiatan dengan pagination + tenant isolation."""
+    """Laporan presensi kegiatan dengan visibilitas 3 tingkat, filter lengkap, dan paginasi."""
     if current_user.role not in ('admin_opd', 'super_admin'):
         return jsonify({"error": "Akses Ditolak."}), 403
 
     kegiatan_id = request.args.get('kegiatan_id', type=int)
+    start_date_str = request.args.get('start_date', '').strip()
+    end_date_str = request.args.get('end_date', '').strip()
+    opd_id_filter = request.args.get('opd_id', type=int)
+    kategori_filter = request.args.get('kategori', '').strip().lower()
+    cakupan_filter = request.args.get('cakupan', '').strip().lower()
+    device_sn_filter = request.args.get('device_sn', '').strip()
     search = request.args.get('search', '').strip()
-    page = request.args.get('page', 1, type=int)
-    per_page = request.args.get('per_page', 20, type=int)
+    sort_by = request.args.get('sort', 'newest').strip().lower()
+    page = max(1, request.args.get('page', 1, type=int) or 1)
+    raw_per_page = request.args.get('per_page', 20, type=int) or 20
+    per_page = max(1, min(raw_per_page, 100000))
 
-    query = db.session.query(PresensiKegiatan, DataPegawai, JadwalKegiatan, User
-    ).join(DataPegawai, PresensiKegiatan.nip == DataPegawai.nip
-    ).join(JadwalKegiatan, PresensiKegiatan.kegiatan_id == JadwalKegiatan.id
-    ).outerjoin(User, User.nip == PresensiKegiatan.nip)
+    start_date_val = None
+    end_date_val = None
+    if start_date_str:
+        try:
+            start_date_val = datetime.strptime(start_date_str, '%Y-%m-%d').date()
+        except ValueError:
+            return jsonify({"error": "Format start_date harus YYYY-MM-DD."}), 400
+    if end_date_str:
+        try:
+            end_date_val = datetime.strptime(end_date_str, '%Y-%m-%d').date()
+        except ValueError:
+            return jsonify({"error": "Format end_date harus YYYY-MM-DD."}), 400
+    if start_date_val and end_date_val and start_date_val > end_date_val:
+        return jsonify({"error": "Tanggal mulai tidak boleh melebihi tanggal selesai."}), 400
 
+    rbac_query = db.session.query(
+        PresensiKegiatan, JadwalKegiatan, UserAsn, UserNonAsn, DataPegawai
+    ).join(
+        JadwalKegiatan, PresensiKegiatan.kegiatan_id == JadwalKegiatan.id
+    ).outerjoin(
+        UserAsn, UserAsn.nip == PresensiKegiatan.nip
+    ).outerjoin(
+        UserNonAsn, UserNonAsn.nik == PresensiKegiatan.nip
+    ).outerjoin(
+        DataPegawai, DataPegawai.nip == PresensiKegiatan.nip
+    )
+
+    if current_user.role == 'admin_opd':
+        rbac_query = rbac_query.filter(db.or_(
+            JadwalKegiatan.opd_id == current_user.opd_id,
+            UserAsn.opd_id == current_user.opd_id,
+            UserNonAsn.opd_id == current_user.opd_id,
+        ))
+
+    # Ekstrak opsi dropdown dari cakupan RBAC sebelum filter pengguna diterapkan
+    device_rows = rbac_query.with_entities(PresensiKegiatan.device_sn).distinct().all()
+    available_devices = sorted({row[0] for row in device_rows if row[0] and str(row[0]).strip()})
+
+    if current_user.role == 'super_admin':
+        opd_objs = MasterOpd.query.order_by(MasterOpd.nama_opd.asc()).all()
+    else:
+        opd_pairs = rbac_query.with_entities(UserAsn.opd_id, UserNonAsn.opd_id).distinct().all()
+        visible_opd_ids = set()
+        if current_user.opd_id is not None:
+            visible_opd_ids.add(current_user.opd_id)
+        for asn_oid, non_asn_oid in opd_pairs:
+            if asn_oid is not None:
+                visible_opd_ids.add(asn_oid)
+            if non_asn_oid is not None:
+                visible_opd_ids.add(non_asn_oid)
+        opd_objs = (
+            MasterOpd.query.filter(MasterOpd.id.in_(list(visible_opd_ids)))
+            .order_by(MasterOpd.nama_opd.asc())
+            .all()
+            if visible_opd_ids
+            else []
+        )
+    available_opds = [{"id": o.id, "nama_opd": o.nama_opd} for o in opd_objs]
+
+    query = rbac_query
     if kegiatan_id:
         query = query.filter(PresensiKegiatan.kegiatan_id == kegiatan_id)
-    if current_user.role == 'admin_opd':
-        query = query.filter(User.opd_id == current_user.opd_id)
-    if search:
+    if start_date_val:
+        query = query.filter(PresensiKegiatan.waktu_scan >= datetime.combine(start_date_val, time_type.min))
+    if end_date_val:
+        query = query.filter(PresensiKegiatan.waktu_scan <= datetime.combine(end_date_val, time_type.max))
+    if opd_id_filter:
         query = query.filter(db.or_(
-            DataPegawai.nama_lengkap.ilike(f'%{search}%'),
-            DataPegawai.nip.ilike(f'%{search}%')))
+            UserAsn.opd_id == opd_id_filter,
+            UserNonAsn.opd_id == opd_id_filter,
+        ))
+    if kategori_filter in ('non_asn', 'non-asn'):
+        query = query.filter(UserNonAsn.id.isnot(None))
+    elif kategori_filter == 'asn':
+        query = query.filter(UserNonAsn.id.is_(None))
+    if cakupan_filter == 'global':
+        query = query.filter(JadwalKegiatan.is_global.is_(True))
+    elif cakupan_filter == 'internal':
+        query = query.filter(JadwalKegiatan.is_global.is_(False))
+    if device_sn_filter:
+        query = query.filter(PresensiKegiatan.device_sn == device_sn_filter)
+    if search:
+        like_term = f'%{search}%'
+        query = query.filter(db.or_(
+            PresensiKegiatan.nip.ilike(like_term),
+            UserAsn.nama_lengkap.ilike(like_term),
+            UserNonAsn.nama_lengkap.ilike(like_term),
+            DataPegawai.nama_lengkap.ilike(like_term),
+            JadwalKegiatan.nama_kegiatan.ilike(like_term),
+        ))
 
-    total = query.count()
-    records = query.order_by(PresensiKegiatan.waktu_scan.desc()).offset((page-1)*per_page).limit(per_page).all()
+    summary_rows = query.with_entities(
+        PresensiKegiatan.id,
+        UserAsn.opd_id,
+        UserNonAsn.id,
+        UserNonAsn.opd_id,
+    ).all()
+    total = len(summary_rows)
+    total_non_asn = sum(1 for r in summary_rows if r[2] is not None)
+    total_asn = total - total_non_asn
+    distinct_opds = {
+        (r[3] if r[2] is not None else r[1])
+        for r in summary_rows
+        if (r[3] if r[2] is not None else r[1]) is not None
+    }
+
+    if sort_by == 'oldest':
+        order_clauses = (PresensiKegiatan.waktu_scan.asc(), PresensiKegiatan.id.asc())
+    elif sort_by == 'name_asc':
+        name_expr = db.func.coalesce(
+            UserNonAsn.nama_lengkap,
+            UserAsn.nama_lengkap,
+            DataPegawai.nama_lengkap,
+            PresensiKegiatan.nip,
+        )
+        order_clauses = (name_expr.asc(), PresensiKegiatan.waktu_scan.desc())
+    elif sort_by == 'kegiatan_asc':
+        order_clauses = (JadwalKegiatan.nama_kegiatan.asc(), PresensiKegiatan.waktu_scan.desc())
+    else:
+        order_clauses = (PresensiKegiatan.waktu_scan.desc(), PresensiKegiatan.id.desc())
+
+    records = query.order_by(*order_clauses).offset((page - 1) * per_page).limit(per_page).all()
 
     data = []
-    for pk, pegawai, kg, usr in records:
-        opd_name = usr.opd.nama_opd if usr and usr.opd else '-'
-        data.append({"id": pk.id, "nip": pk.nip, "nama_lengkap": pegawai.nama_lengkap,
-            "opd": opd_name, "kegiatan_id": kg.id, "nama_kegiatan": kg.nama_kegiatan,
-            "waktu_scan": pk.waktu_scan.strftime('%Y-%m-%d %H:%M:%S'), "device_sn": pk.device_sn})
+    for pk, kg, usr_asn, usr_non_asn, pegawai in records:
+        if usr_non_asn:
+            nama_lengkap = usr_non_asn.nama_lengkap
+            opd_id_row = usr_non_asn.opd_id
+            opd_name = usr_non_asn.opd.nama_opd if usr_non_asn.opd else '-'
+            kategori = 'Non-ASN'
+        elif usr_asn:
+            nama_lengkap = usr_asn.nama_lengkap
+            opd_id_row = usr_asn.opd_id
+            opd_name = usr_asn.opd.nama_opd if usr_asn.opd else '-'
+            kategori = 'ASN'
+        else:
+            nama_lengkap = pegawai.nama_lengkap if pegawai else pk.nip
+            opd_id_row = None
+            opd_name = '-'
+            kategori = 'ASN'
 
-    return jsonify({"data": data, "total_records": total, "current_page": page,
-        "per_page": per_page, "total_pages": math.ceil(total / per_page) if per_page > 0 else 1}), 200
+        opd_pembuat_nama = (
+            kg.opd.nama_opd
+            if kg.opd
+            else ("Pemerintah Daerah (Global)" if kg.is_global else "Super Admin")
+        )
+        data.append({
+            "id": pk.id,
+            "nip": pk.nip,
+            "nama_lengkap": nama_lengkap,
+            "kategori": kategori,
+            "opd_id": opd_id_row,
+            "opd": opd_name,
+            "kegiatan_id": kg.id,
+            "nama_kegiatan": kg.nama_kegiatan,
+            "is_global": kg.is_global,
+            "cakupan": "Global" if kg.is_global else "Internal",
+            "opd_pembuat_nama": opd_pembuat_nama,
+            "waktu_scan": pk.waktu_scan.strftime('%Y-%m-%d %H:%M:%S'),
+            "device_sn": pk.device_sn,
+        })
+
+    return jsonify({
+        "data": data,
+        "total_records": total,
+        "current_page": page,
+        "per_page": per_page,
+        "total_pages": math.ceil(total / per_page) if per_page > 0 else 1,
+        "summary": {
+            "total_hadir": total,
+            "total_asn": total_asn,
+            "total_non_asn": total_non_asn,
+            "total_opd": len(distinct_opds),
+        },
+        "filter_options": {
+            "devices": available_devices,
+            "opds": available_opds,
+        },
+    }), 200
 
 
 # ==========================================
