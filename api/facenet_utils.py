@@ -378,6 +378,76 @@ def compare_faces(test_embedding, known_embeddings, threshold=None, test_embeddi
     return best_similarity
 
 
+def prune_outlier_embeddings(embeddings, min_coherence=0.60):
+    """
+    Menyaring embedding pendaftar dari foto outlier (misal foto korupted/terbalik)
+    berdasarkan rata-rata kemiripan leave-one-out antar sampel milik orang yang sama.
+    """
+    normed = []
+    for emb in (embeddings or []):
+        if emb is None:
+            continue
+        arr = np.asarray(emb, dtype="float32")
+        n = float(np.linalg.norm(arr))
+        if n > 1e-9:
+            normed.append(arr / n)
+
+    if len(normed) <= 2:
+        return normed
+
+    coherences = []
+    for i, vec in enumerate(normed):
+        others = [float(np.dot(vec, normed[j])) for j in range(len(normed)) if j != i]
+        coherences.append(sum(others) / len(others))
+
+    kept = [vec for vec, coh in zip(normed, coherences) if coh >= min_coherence]
+    if len(kept) < 2:
+        ranked = sorted(zip(coherences, normed), key=lambda pair: pair[0], reverse=True)
+        return [vec for _, vec in ranked[:2]]
+    return kept
+
+
+def score_face_identity(test_embedding, known_embeddings, min_coherence=0.60):
+    """
+    Menghitung skor kemiripan Multi-Gate terhadap satu identitas:
+    (centroid_similarity, mean_similarity, max_similarity) pada vektor L2-normalized.
+    """
+    if test_embedding is None or not known_embeddings:
+        return 0.0, 0.0, 0.0
+
+    q_arr = None
+    if isinstance(test_embedding, (list, tuple)):
+        for cand in test_embedding:
+            if cand is not None:
+                q_arr = np.asarray(cand, dtype="float32")
+                break
+    else:
+        q_arr = np.asarray(test_embedding, dtype="float32")
+
+    if q_arr is None:
+        return 0.0, 0.0, 0.0
+    q_norm = float(np.linalg.norm(q_arr))
+    if q_norm <= 1e-9:
+        return 0.0, 0.0, 0.0
+    q = q_arr / q_norm
+
+    clean_embs = prune_outlier_embeddings(known_embeddings, min_coherence=min_coherence)
+    if not clean_embs:
+        return 0.0, 0.0, 0.0
+
+    centroid = np.mean(clean_embs, axis=0)
+    c_norm = float(np.linalg.norm(centroid))
+    if c_norm <= 1e-9:
+        return 0.0, 0.0, 0.0
+    centroid = centroid / c_norm
+
+    centroid_sim = float(np.dot(q, centroid))
+    sims = [float(np.dot(q, emb)) for emb in clean_embs]
+    mean_sim = float(np.mean(sims))
+    max_sim = float(np.max(sims))
+    return centroid_sim, mean_sim, max_sim
+
+
 # ============================================
 # HELPER: Read TXT metadata
 # ============================================
