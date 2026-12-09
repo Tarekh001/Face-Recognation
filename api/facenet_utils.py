@@ -8,6 +8,7 @@ from PIL import Image, ImageOps
 from scipy.spatial.distance import cosine
 
 import threading
+from api.embedding_cache import invalidate_embedding_cache
 
 # ============================================
 # INISIALISASI MODEL (Satu kali saat startup)
@@ -513,6 +514,7 @@ def register_user_and_generate_embeddings(person_nip, person_name, image_files):
         with open(txt_path, "w", encoding="utf-8") as f:
             f.write(f"[{person_nip}, {person_name}]\n")
 
+        invalidate_embedding_cache(person_nip)
         print(f"   📦 {len(embeddings)}/{len(image_files)} embedding disimpan untuk {person_name}")
         return {"message": f"{len(embeddings)} embeddings saved for {person_nip} (MTCNN pipeline)"}, 200
     else:
@@ -548,6 +550,7 @@ def refresh_user_embeddings(nip):
         pkl_path = os.path.join(emb_folder, f"{nip}.pkl")
         with open(pkl_path, "wb") as f:
             pickle.dump(new_embeddings, f)
+        invalidate_embedding_cache(str(nip))
         print(f"   🔄 [REFRESH] Berhasil memperbarui {len(new_embeddings)} embedding untuk {nip}")
         return True
     return False

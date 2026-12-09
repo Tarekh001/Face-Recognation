@@ -1,5 +1,7 @@
 import uuid
 import os
+import json
+import time
 import pickle
 import math
 import jwt
@@ -29,7 +31,7 @@ from models import (
     RosterJadwalShift,
 )
 from functools import wraps
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, request, jsonify, Response
 from api.facenet_utils import (
     get_embedding,
     get_embeddings,
@@ -38,6 +40,10 @@ from api.facenet_utils import (
     read_txt,
     is_valid_image,
     register_user_and_generate_embeddings,
+)
+from api.embedding_cache import (
+    get_embedding_cache,
+    invalidate_embedding_cache,
 )
 from config.config import (
     EMBEDDINGS_DIR,
@@ -57,6 +63,11 @@ import holidays
 
 api_blueprint = Blueprint("api", __name__)
 SECRET_KEY = "diskominfo_tangerang_secret_key"
+_EMBEDDING_CACHE = get_embedding_cache(
+    EMBEDDINGS_DIR,
+    ADMIN_EMBEDDINGS_DIR,
+    FACE_OUTLIER_MIN_COHERENCE,
+)
 
 # ==========================================
 # HELPER FUNCTIONS
@@ -583,85 +594,227 @@ def _match_face_multi_gate(
     allow_admin_dir_fallback=False,
 ):
     """
-    Pencocokan wajah Multi-Gate (Centroid + Mean + Margin Gap Top1 vs Top2).
+    Pencocokan wajah Multi-Gate (Centroid + Mean + Margin Gap Top1 vs Top2)
+    menggunakan In-Memory Embedding Cache (NumPy).
     Mengembalikan dict hasil evaluasi beserta detail top1/top2 untuk logging.
     """
-    scored = []
-    if candidate_ids is None:
-        folders = [
-            f for f in os.listdir(EMBEDDINGS_DIR)
-            if os.path.isdir(os.path.join(EMBEDDINGS_DIR, f))
-        ]
+    return _EMBEDDING_CACHE.match_multi_gate(
+        test_embedding=test_embedding,
+        candidate_ids=candidate_ids,
+        centroid_threshold=centroid_threshold,
+        mean_threshold=mean_threshold,
+        margin_gap=margin_gap,
+        require_margin=require_margin,
+        allow_admin_dir_fallback=allow_admin_dir_fallback,
+    )
+
+
+def _lookup_identity_info(cand):
+    """Melengkapi hasil skor pencocokan dengan identitas & OPD (read-only)."""
+    if not cand:
+        return None
+
+    cand_nip = cand["nip"]
+    nama_lengkap = cand.get("name") or cand_nip
+    opd_id = None
+    nama_opd = None
+    tipe_pegawai = "UNREGISTERED"
+
+    user_asn = UserAsn.query.filter_by(nip=cand_nip).first()
+    if user_asn:
+        nama_lengkap = user_asn.nama_lengkap or nama_lengkap
+        opd_id = user_asn.opd_id
+        tipe_pegawai = "ASN"
     else:
-        folders = list(candidate_ids)
-
-    for folder_name in folders:
-        pkl_path = os.path.join(EMBEDDINGS_DIR, folder_name, f"{folder_name}.pkl")
-        txt_path = os.path.join(EMBEDDINGS_DIR, folder_name, f"{folder_name}.txt")
-        if (not os.path.exists(pkl_path)) and allow_admin_dir_fallback:
-            pkl_path = os.path.join(ADMIN_EMBEDDINGS_DIR, folder_name, f"{folder_name}.pkl")
-            txt_path = os.path.join(ADMIN_EMBEDDINGS_DIR, folder_name, f"{folder_name}.txt")
-
-        if not os.path.exists(pkl_path):
-            continue
-
-        with open(pkl_path, "rb") as f:
-            known_embeddings = pickle.load(f)
-
-        cent_sim, mean_sim, max_sim = score_face_identity(
-            test_embedding, known_embeddings, FACE_OUTLIER_MIN_COHERENCE
-        )
-        if os.path.exists(txt_path):
-            cand_nip, cand_name = read_txt(txt_path)
+        user_na = UserNonAsn.query.filter_by(nik=cand_nip).first()
+        if user_na:
+            nama_lengkap = user_na.nama_lengkap or nama_lengkap
+            opd_id = user_na.opd_id
+            tipe_pegawai = "NON_ASN"
         else:
-            cand_nip, cand_name = folder_name, folder_name
+            peg = DataPegawai.query.filter_by(nip=cand_nip).first()
+            if peg:
+                nama_lengkap = peg.nama_lengkap or nama_lengkap
+                opd_id = peg.opd_id
 
-        scored.append({
-            "nip": cand_nip,
-            "name": cand_name,
-            "centroid": cent_sim,
-            "mean": mean_sim,
-            "max": max_sim,
-            "sample_count": len(known_embeddings) if known_embeddings else 0,
-        })
+    if opd_id is not None:
+        opd_obj = MasterOpd.query.get(opd_id)
+        if opd_obj:
+            nama_opd = opd_obj.nama_opd
 
-    if not scored:
-        return {
-            "matched": False,
-            "reason": "NO_CANDIDATES",
-            "evaluated": 0,
-            "top1": None,
-            "top2": None,
-            "margin_gap": 0.0,
-        }
-
-    scored.sort(key=lambda r: (r["centroid"], r["mean"]), reverse=True)
-    top1 = scored[0]
-    top2 = scored[1] if len(scored) >= 2 else None
-    actual_gap = (top1["centroid"] - top2["centroid"]) if top2 else 1.0
-
-    effective_mean_thr = 0.0 if top1["sample_count"] <= 1 else mean_threshold
-    passed_centroid = top1["centroid"] >= centroid_threshold
-    passed_mean = top1["mean"] >= effective_mean_thr
-    passed_gap = (not require_margin) or (top2 is None) or (actual_gap >= margin_gap)
-
-    matched = bool(passed_centroid and passed_mean and passed_gap)
-    reason = "MATCH"
-    if not passed_centroid:
-        reason = "BELOW_CENTROID_THRESHOLD"
-    elif not passed_mean:
-        reason = "BELOW_MEAN_THRESHOLD"
-    elif not passed_gap:
-        reason = "AMBIGUOUS_MARGIN_GAP"
-
+    centroid_val = float(cand["centroid"])
     return {
-        "matched": matched,
-        "reason": reason,
-        "evaluated": len(scored),
-        "top1": top1,
-        "top2": top2,
-        "margin_gap": actual_gap,
+        "nip": cand_nip,
+        "nama_lengkap": nama_lengkap,
+        "opd_id": opd_id,
+        "nama_opd": nama_opd,
+        "tipe_pegawai": tipe_pegawai,
+        "centroid": round(centroid_val, 4),
+        "mean": round(float(cand["mean"]), 4),
+        "max": round(float(cand["max"]), 4),
+        "similarity_pct": float(round(centroid_val * 100, 1)),
+        "sample_count": cand.get("sample_count", 0),
     }
+
+
+def _handle_predict_identify_test():
+    """
+    Mode diagnostik read-only untuk pengujian pengenalan wajah oleh Super Admin.
+    Tidak mencatat presensi, tidak menyentuh device/SPOT, dan dikendalikan flag .env.
+    """
+    # Lapis 1: Feature Flag (.env)
+    if os.environ.get("ENABLE_FACE_IDENTIFY_TEST", "false").lower() not in ("1", "true", "yes"):
+        return jsonify({
+            "error": "FEATURE_DISABLED",
+            "message": "Mode pengujian identifikasi wajah sedang dinonaktifkan (ENABLE_FACE_IDENTIFY_TEST=false).",
+        }), 403
+
+    # Lapis 2: Otorisasi ketat JWT Super Admin
+    auth_header = (request.headers.get("Authorization") or "").strip()
+    parts = auth_header.split()
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return jsonify({"error": "UNAUTHORIZED", "message": "Token Super Admin wajib disertakan."}), 401
+
+    try:
+        data = jwt.decode(parts[1], SECRET_KEY, algorithms=["HS256"])
+        current_user = User.query.filter_by(nip=data.get("nip")).first()
+    except Exception:
+        return jsonify({"error": "UNAUTHORIZED", "message": "Token tidak valid atau kedaluwarsa!"}), 401
+
+    if not current_user or current_user.role != "super_admin":
+        return jsonify({
+            "error": "FORBIDDEN",
+            "message": "Mode pengujian identifikasi hanya dapat diakses oleh Super Admin.",
+        }), 403
+
+    # Validasi & ekstraksi foto
+    if "photo" not in request.files:
+        return jsonify({"error": "Image file is required"}), 400
+
+    photo = request.files["photo"]
+    if not photo or not photo.filename or not allowed_file(photo.filename):
+        return jsonify({"error": "File type not allowed."}), 400
+
+    image_path = os.path.join(TEMP_DIR, f"identify_{uuid4().hex}.jpg")
+    photo.save(image_path)
+    try:
+        test_embedding = get_embedding(image_path, allow_fallback=False)
+    finally:
+        try:
+            if os.path.exists(image_path):
+                os.remove(image_path)
+        except Exception:
+            pass
+
+    if test_embedding is None:
+        return jsonify({
+            "error": "NO_FACE_DETECTED",
+            "message": "Wajah tidak terdeteksi dengan jelas.",
+        }), 400
+
+    # Scope kandidat: global (default) atau per-OPD bila opd_id diberikan
+    opd_id_raw = request.args.get("opd_id") or request.form.get("opd_id")
+    if opd_id_raw is not None and str(opd_id_raw).strip() != "":
+        try:
+            opd_id = int(opd_id_raw)
+        except ValueError:
+            return jsonify({"error": "INVALID_OPD_ID", "message": "Parameter opd_id harus berupa angka."}), 400
+        candidate_ids = _get_opd_candidate_ids(opd_id)
+        scope = f"opd:{opd_id}"
+    else:
+        candidate_ids = None
+        scope = "global"
+
+    t0 = time.perf_counter()
+    match_res = _match_face_multi_gate(
+        test_embedding,
+        candidate_ids=candidate_ids,
+        centroid_threshold=THRESHOLD,
+        mean_threshold=FACE_MEAN_THRESHOLD,
+        margin_gap=FACE_MARGIN_GAP,
+        require_margin=True,
+    )
+    match_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    top1_info = _lookup_identity_info(match_res["top1"])
+    top2_info = _lookup_identity_info(match_res["top2"])
+    best_nip = top1_info["nip"] if top1_info else "unknown"
+    top1_pct = top1_info["similarity_pct"] if top1_info else 0.0
+
+    # Lapis 3: Catat ke audit_logs tanpa menyentuh presensi_asn / devices / SPOT
+    catat_audit(
+        current_user.id,
+        "TEST_FACE_IDENTIFY",
+        "face_identify_test",
+        f"Uji identifikasi wajah ({scope}): matched={match_res['matched']}, reason={match_res['reason']}, top1={best_nip} ({top1_pct}%)",
+        target_record_id=best_nip,
+    )
+
+    gap_val = round(float(match_res["margin_gap"]), 4)
+    gap_pct = round(gap_val * 100, 2)
+    min_gap_pct = round(FACE_MARGIN_GAP * 100, 1)
+
+    if top1_info:
+        status_label = "COCOK" if match_res["matched"] else f"DITOLAK ({match_res['reason']})"
+        opd_label = top1_info["nama_opd"] or "-"
+        ringkasan = (
+            f"{status_label}: {top1_info['nama_lengkap']} ({top1_info['nip']}) | "
+            f"{opd_label} | Kemiripan {top1_pct}% | Gap {gap_pct}% (min {min_gap_pct}%)"
+        )
+    else:
+        ringkasan = f"DITOLAK ({match_res['reason']}): Tidak ada kandidat yang dievaluasi."
+
+    payload = {
+        "status": "COCOK" if match_res["matched"] else "DITOLAK",
+        "ringkasan": ringkasan,
+        "matched": match_res["matched"],
+        "reason": match_res["reason"],
+        "mode": "identify_test",
+        "read_only": True,
+        "scope": scope,
+        "evaluated": match_res["evaluated"],
+        "match_ms": match_ms,
+        "margin_gap": gap_val,
+        "thresholds": {
+            "centroid": THRESHOLD,
+            "mean": FACE_MEAN_THRESHOLD,
+            "margin_gap": FACE_MARGIN_GAP,
+        },
+        "top1": top1_info,
+        "top2": top2_info,
+    }
+
+    out_fmt = (request.args.get("format") or request.form.get("format") or "json").strip().lower()
+    if out_fmt == "text":
+        def _fmt_cand(label, info):
+            if not info:
+                return f"[{label}] -"
+            return (
+                f"[{label}] {info['nama_lengkap']} ({info['nip']})\n"
+                f"        OPD      : {info['nama_opd'] or '-'} (opd_id={info['opd_id']}, {info['tipe_pegawai']})\n"
+                f"        Skor     : {info['similarity_pct']}% (centroid={info['centroid']}, mean={info['mean']}, max={info['max']}, sampel={info['sample_count']})"
+            )
+
+        lines = [
+            "============================================================",
+            "HASIL UJI IDENTIFIKASI WAJAH (READ-ONLY)",
+            "============================================================",
+            f"Status     : {payload['status']} ({payload['reason']})",
+            f"Ringkasan  : {ringkasan}",
+            f"Scope      : {scope} ({payload['evaluated']} kandidat, {match_ms} ms)",
+            f"Margin Gap : {gap_pct}% (min {min_gap_pct}% | threshold centroid={THRESHOLD}, mean={FACE_MEAN_THRESHOLD})",
+            "------------------------------------------------------------",
+            _fmt_cand("TOP 1", top1_info),
+            _fmt_cand("TOP 2", top2_info),
+            "============================================================",
+        ]
+        return Response("\n".join(lines) + "\n", status=200, mimetype="text/plain; charset=utf-8")
+
+    return Response(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        status=200,
+        mimetype="application/json; charset=utf-8",
+    )
 
 
 # ==========================================
@@ -669,6 +822,10 @@ def _match_face_multi_gate(
 # ==========================================
 @api_blueprint.route('/predict', methods=['POST'])
 def predict():
+    mode = (request.args.get("mode") or request.form.get("mode") or "").strip().lower()
+    if mode == "identify":
+        return _handle_predict_identify_test()
+
     if 'photo' not in request.files:
         return jsonify({"error": "Image file is required"}), 400
 
@@ -1834,6 +1991,7 @@ def _handle_biometric_reregistration(existing_user, target_opd, files, actor_id,
     old_samples_dir = os.path.join(curr_dir, "samples", person_nip)
     if os.path.exists(old_embedding_dir):
         shutil.rmtree(old_embedding_dir)
+        invalidate_embedding_cache(person_nip)
     if os.path.exists(old_samples_dir):
         shutil.rmtree(old_samples_dir)
 
@@ -1868,6 +2026,7 @@ def _cleanup_orphan_face_files(person_id):
     curr_dir = os.getcwd()
     for base_folder in ("samples", "samples_embedding"):
         shutil.rmtree(os.path.join(curr_dir, base_folder, str(person_id)), ignore_errors=True)
+    invalidate_embedding_cache(str(person_id))
 
 
 def _process_registration(person_nip, person_name, files, target_opd_id, source, actor_id=None, role='ASN'):
@@ -2214,6 +2373,7 @@ def update_user_profile(current_user, nip):
 
         if os.path.exists(old_embedding_dir):
             shutil.rmtree(old_embedding_dir)
+            invalidate_embedding_cache(nip)
             print(f"   🗑️ Embedding lama untuk {nip} dihapus.")
         if os.path.exists(old_samples_dir):
             shutil.rmtree(old_samples_dir)
@@ -4883,6 +5043,8 @@ def migrate_misclassified_asn_to_non_asn(current_user):
                     os.remove(old_txt)
                 with open(new_txt, "w", encoding="utf-8") as tf:
                     tf.write(f"[{target_nik}, {non_asn.nama_lengkap}]\n")
+                invalidate_embedding_cache(old_nip)
+                invalidate_embedding_cache(target_nik)
 
     catat_audit(
         current_user.id,
