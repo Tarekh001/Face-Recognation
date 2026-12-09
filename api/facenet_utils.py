@@ -8,6 +8,7 @@ from PIL import Image, ImageOps
 from scipy.spatial.distance import cosine
 
 import threading
+from api.embedding_cache import invalidate_embedding_cache
 
 # ============================================
 # INISIALISASI MODEL (Satu kali saat startup)
@@ -15,6 +16,8 @@ import threading
 facenet = FaceNet()
 model = facenet.model
 detector = MTCNN()
+# Serialize TensorFlow/MTCNN graph execution across concurrent Flask request threads.
+_INFERENCE_LOCK = threading.RLock()
 
 print("✅ [INIT] FaceNet + MTCNN Face Detector berhasil dimuat.")
 
@@ -31,7 +34,7 @@ def _is_upright_face(face):
     kp = face['keypoints']
     eye_y = (kp['left_eye'][1] + kp['right_eye'][1]) / 2.0
     mouth_y = (kp['mouth_left'][1] + kp['mouth_right'][1]) / 2.0
-    # Pada orientasi tegak normal, mata HARUS berada di atas mulut (y mata < y mulut)
+    # Pada orientasi tegak normal
     if eye_y >= mouth_y:
         return False
     # Jarak horizontal mata harus lebih besar dari perbedaan vertikal
@@ -89,7 +92,7 @@ def align_and_square_crop(img_rgb, face, target_size=(160, 160), margin_ratio=1.
             aligned_img = cv2.warpAffine(
                 img_rgb, M, (iw, ih),
                 flags=cv2.INTER_CUBIC,
-                borderMode=cv2.BORDER_REFLECT_101
+                borderMode=cv2.BORDER_REPLICATE
             )
            
             pt = np.array([cx, cy, 1.0])
@@ -118,7 +121,7 @@ def align_and_square_crop(img_rgb, face, target_size=(160, 160), margin_ratio=1.
     if pad_l > 0 or pad_t > 0 or pad_r > 0 or pad_b > 0:
         padded = cv2.copyMakeBorder(
             aligned_img, pad_t, pad_b, pad_l, pad_r,
-            cv2.BORDER_REFLECT_101
+            cv2.BORDER_REPLICATE
         )
         crop_np = padded[y1 + pad_t : y2 + pad_t, x1 + pad_l : x2 + pad_l]
     else:
@@ -147,7 +150,8 @@ def detect_and_crop_face(image_path, target_size=(160, 160), return_mirror=False
         ih, iw = img_rgb.shape[:2]
 
         # 1. Coba deteksi pada orientasi asli (0°)
-        results_0 = detector.detect_faces(img_rgb)
+        with _INFERENCE_LOCK:
+            results_0 = detector.detect_faces(img_rgb)
         best_face_0 = _filter_best_real_face(results_0, min_size=50, require_upright=True)
 
         best_candidate = None
@@ -171,16 +175,17 @@ def detect_and_crop_face(image_path, target_size=(160, 160), return_mirror=False
                     'conf': best_face_0['confidence']
                 })
 
-            # Evaluasi rotasi kemiringan (90° dan 270°). 
-            # 180° diabaikan karena presensi fisik manusia tidak pernah terbalik (upside down)
+            # Evaluasi rotasi kemiringan (90°, 270°, dan 180° untuk tablet reverse-landscape)
             all_rotations = [
                 (90, cv2.ROTATE_90_CLOCKWISE),
                 (270, cv2.ROTATE_90_COUNTERCLOCKWISE),
+                (180, cv2.ROTATE_180),
             ]
 
             for angle, rot_code in all_rotations:
                 rot_img = cv2.rotate(img_rgb, rot_code)
-                res = detector.detect_faces(rot_img)
+                with _INFERENCE_LOCK:
+                    res = detector.detect_faces(rot_img)
                 f = _filter_best_real_face(res, min_size=50, require_upright=True)
                 if f and f['confidence'] >= 0.80:
                     candidates.append({
@@ -213,9 +218,15 @@ def detect_and_crop_face(image_path, target_size=(160, 160), return_mirror=False
             print(f"   ✅ [FaceNet] MTCNN OK (rot: {detected_rot}°, conf: {conf:.3f}, box: [{x},{y},{w},{h}], 1:1 square crop)")
 
             if multi_margin:
-                # Crop tighter (margin 1.00) untuk mencocokkan fitur wajah inti / foto registrasi close-up
+                # Crop tighter (margin 1.15) untuk mencocokkan fitur wajah inti / foto registrasi close-up
                 tight_norm = align_and_square_crop(active_rgb, best_face, target_size=target_size, margin_ratio=1.15)
                 tight_tensor = np.expand_dims(tight_norm, axis=0)
+                ah, aw = active_rgb.shape[:2]
+                face_coverage = max(w / max(aw, 1), h / max(ah, 1))
+                if face_coverage >= 0.65:
+                    core_norm = align_and_square_crop(active_rgb, best_face, target_size=target_size, margin_ratio=1.02)
+                    core_tensor = np.expand_dims(core_norm, axis=0)
+                    return face_tensor, tight_tensor, core_tensor
                 return face_tensor, tight_tensor
 
             if return_mirror:
@@ -270,7 +281,8 @@ def get_embedding(image_path, allow_fallback=False):
         if face is None:
             print(f"   ⚠️ Tidak ada wajah terdeteksi di: {os.path.basename(image_path)}")
             return None
-        embedding = model.predict(face, verbose=0)[0]
+        with _INFERENCE_LOCK:
+            embedding = model.predict(face, verbose=0)[0]
         norm = np.linalg.norm(embedding)
         if norm > 1e-9:
             embedding = embedding / norm
@@ -285,6 +297,7 @@ def get_embeddings(image_path):
     Mengekstrak embedding multi-margin & multi-mirror:
     - Standard square crop (margin 1.35) + mirror
     - Tight square crop (margin 1.15) + mirror
+    - Core facial crop (margin 1.02) + mirror saat coverage wajah >= 65%
     Mengembalikan (primary_embedding, candidate_embeddings_list).
     Semua embedding dinormalisasi L2.
     """
@@ -293,34 +306,22 @@ def get_embeddings(image_path):
         if crops is None or crops[0] is None:
             print(f"   ⚠️ Tidak ada wajah terdeteksi di: {os.path.basename(image_path)}")
             return None, None
-        face_std, face_tight = crops
+        face_crops = [c for c in crops if c is not None]
 
-        # 1. Standard crop & mirror
-        emb_std = model.predict(face_std, verbose=0)[0]
-        norm_std = np.linalg.norm(emb_std)
-        if norm_std > 1e-9:
-            emb_std = emb_std / norm_std
+        def _predict_l2(tensor):
+            with _INFERENCE_LOCK:
+                emb = model.predict(tensor, verbose=0)[0]
+            norm_val = np.linalg.norm(emb)
+            return emb / norm_val if norm_val > 1e-9 else emb
 
-        face_std_flip = np.expand_dims(np.fliplr(face_std[0]), axis=0)
-        emb_std_flip = model.predict(face_std_flip, verbose=0)[0]
-        norm_sf = np.linalg.norm(emb_std_flip)
-        if norm_sf > 1e-9:
-            emb_std_flip = emb_std_flip / norm_sf
+        candidates = []
+        for crop_tensor in face_crops:
+            emb = _predict_l2(crop_tensor)
+            flip_tensor = np.expand_dims(np.fliplr(crop_tensor[0]), axis=0)
+            emb_flip = _predict_l2(flip_tensor)
+            candidates.extend([emb, emb_flip])
 
-        # 2. Tight crop & mirror
-        emb_tight = model.predict(face_tight, verbose=0)[0]
-        norm_t = np.linalg.norm(emb_tight)
-        if norm_t > 1e-9:
-            emb_tight = emb_tight / norm_t
-
-        face_tight_flip = np.expand_dims(np.fliplr(face_tight[0]), axis=0)
-        emb_tight_flip = model.predict(face_tight_flip, verbose=0)[0]
-        norm_tf = np.linalg.norm(emb_tight_flip)
-        if norm_tf > 1e-9:
-            emb_tight_flip = emb_tight_flip / norm_tf
-
-        candidates = [emb_std, emb_std_flip, emb_tight, emb_tight_flip]
-        return emb_std, candidates
+        return candidates[0], candidates
     except Exception as e:
         print(f"   ❌ Error extracting embeddings: {e}")
         return None, None
@@ -376,6 +377,76 @@ def compare_faces(test_embedding, known_embeddings, threshold=None, test_embeddi
                 best_similarity = similarity
 
     return best_similarity
+
+
+def prune_outlier_embeddings(embeddings, min_coherence=0.60):
+    """
+    Menyaring embedding pendaftar dari foto outlier (misal foto korupted/terbalik)
+    berdasarkan rata-rata kemiripan leave-one-out antar sampel milik orang yang sama.
+    """
+    normed = []
+    for emb in (embeddings or []):
+        if emb is None:
+            continue
+        arr = np.asarray(emb, dtype="float32")
+        n = float(np.linalg.norm(arr))
+        if n > 1e-9:
+            normed.append(arr / n)
+
+    if len(normed) <= 2:
+        return normed
+
+    coherences = []
+    for i, vec in enumerate(normed):
+        others = [float(np.dot(vec, normed[j])) for j in range(len(normed)) if j != i]
+        coherences.append(sum(others) / len(others))
+
+    kept = [vec for vec, coh in zip(normed, coherences) if coh >= min_coherence]
+    if len(kept) < 2:
+        ranked = sorted(zip(coherences, normed), key=lambda pair: pair[0], reverse=True)
+        return [vec for _, vec in ranked[:2]]
+    return kept
+
+
+def score_face_identity(test_embedding, known_embeddings, min_coherence=0.60):
+    """
+    Menghitung skor kemiripan Multi-Gate terhadap satu identitas:
+    (centroid_similarity, mean_similarity, max_similarity) pada vektor L2-normalized.
+    """
+    if test_embedding is None or not known_embeddings:
+        return 0.0, 0.0, 0.0
+
+    q_arr = None
+    if isinstance(test_embedding, (list, tuple)):
+        for cand in test_embedding:
+            if cand is not None:
+                q_arr = np.asarray(cand, dtype="float32")
+                break
+    else:
+        q_arr = np.asarray(test_embedding, dtype="float32")
+
+    if q_arr is None:
+        return 0.0, 0.0, 0.0
+    q_norm = float(np.linalg.norm(q_arr))
+    if q_norm <= 1e-9:
+        return 0.0, 0.0, 0.0
+    q = q_arr / q_norm
+
+    clean_embs = prune_outlier_embeddings(known_embeddings, min_coherence=min_coherence)
+    if not clean_embs:
+        return 0.0, 0.0, 0.0
+
+    centroid = np.mean(clean_embs, axis=0)
+    c_norm = float(np.linalg.norm(centroid))
+    if c_norm <= 1e-9:
+        return 0.0, 0.0, 0.0
+    centroid = centroid / c_norm
+
+    centroid_sim = float(np.dot(q, centroid))
+    sims = [float(np.dot(q, emb)) for emb in clean_embs]
+    mean_sim = float(np.mean(sims))
+    max_sim = float(np.max(sims))
+    return centroid_sim, mean_sim, max_sim
 
 
 # ============================================
@@ -443,6 +514,7 @@ def register_user_and_generate_embeddings(person_nip, person_name, image_files):
         with open(txt_path, "w", encoding="utf-8") as f:
             f.write(f"[{person_nip}, {person_name}]\n")
 
+        invalidate_embedding_cache(person_nip)
         print(f"   📦 {len(embeddings)}/{len(image_files)} embedding disimpan untuk {person_name}")
         return {"message": f"{len(embeddings)} embeddings saved for {person_nip} (MTCNN pipeline)"}, 200
     else:
@@ -478,6 +550,7 @@ def refresh_user_embeddings(nip):
         pkl_path = os.path.join(emb_folder, f"{nip}.pkl")
         with open(pkl_path, "wb") as f:
             pickle.dump(new_embeddings, f)
+        invalidate_embedding_cache(str(nip))
         print(f"   🔄 [REFRESH] Berhasil memperbarui {len(new_embeddings)} embedding untuk {nip}")
         return True
     return False

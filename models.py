@@ -16,10 +16,18 @@ db = SQLAlchemy()
 class MasterOpd(db.Model):
     __tablename__ = 'master_opd'
     id = db.Column(db.Integer, primary_key=True)
-    nama_opd = db.Column(db.String(100), nullable=False)
+    nama_opd = db.Column(db.String(150), nullable=False)
     kode_opd = db.Column(db.String(50), unique=True, nullable=False)
     alamat_opd = db.Column(db.Text)
+    kategori_unit = db.Column(db.String(30), nullable=False, default='OPD_INDUK')
+    parent_opd_id = db.Column(db.Integer, db.ForeignKey('master_opd.id', ondelete='SET NULL'), nullable=True)
+    latitude = db.Column(db.Float, nullable=True)
+    longitude = db.Column(db.Float, nullable=True)
+    radius_meter = db.Column(db.Integer, nullable=False, default=100)
     created_at = db.Column(db.DateTime, default=get_wib_time)
+
+    # Hierarki ringan OPD Induk -> Unit Mandiri (RSUD / Puskesmas / Sekolah)
+    parent_opd = db.relationship('MasterOpd', remote_side=[id], backref=db.backref('sub_units', lazy=True))
 
     # Relasi ORM ke 2 domain tabel user (ASN & Non-ASN)
     users = db.relationship('UserAsn', backref='opd', lazy=True)
@@ -34,6 +42,12 @@ class DataPegawai(db.Model):
     pin = db.Column(db.String(50), unique=True, nullable=False)
     nip = db.Column(db.String(50), unique=True, nullable=False)
     nama_lengkap = db.Column(db.String(100), nullable=False)
+    opd_id = db.Column(db.Integer, db.ForeignKey('master_opd.id', ondelete='SET NULL'), nullable=True)
+    kode_unker = db.Column(db.String(50), nullable=True)
+    nama_unit_kerja = db.Column(db.String(255), nullable=True)
+    jabatan = db.Column(db.String(500), nullable=True)
+
+    opd = db.relationship('MasterOpd', backref=db.backref('data_pegawai_list', lazy=True), foreign_keys=[opd_id])
 
 
 # 3a. Tabel Hardware Kiosk
@@ -144,6 +158,7 @@ class UserAksesOpd(db.Model):
     )
 
     opd = db.relationship('MasterOpd', backref=db.backref('akses_users', lazy=True))
+    user = db.relationship('UserAsn', backref=db.backref('akses_opd_list', lazy=True, passive_deletes=True), foreign_keys=[user_nip])
 
 
 # 4d. Tabel Admin-Device Binding

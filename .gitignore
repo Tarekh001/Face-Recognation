@@ -13,6 +13,8 @@ samples/*
 !samples/.gitkeep
 samples_embedding/*
 !samples_embedding/.gitkeep
+admin_embeddings/*
+!admin_embeddings/.gitkeep
 
 # 4. Folder Editor / IDE & AI Agents
 .vscode/

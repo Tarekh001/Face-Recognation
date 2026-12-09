@@ -62,6 +62,20 @@ with app.app_context():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """))
+        db.session.execute(text("""
+            ALTER TABLE master_opd ALTER COLUMN nama_opd TYPE VARCHAR(150);
+            ALTER TABLE master_opd ADD COLUMN IF NOT EXISTS kategori_unit VARCHAR(30) NOT NULL DEFAULT 'OPD_INDUK';
+            ALTER TABLE master_opd ADD COLUMN IF NOT EXISTS parent_opd_id INTEGER REFERENCES master_opd(id) ON DELETE SET NULL;
+            ALTER TABLE master_opd ADD COLUMN IF NOT EXISTS latitude DOUBLE PRECISION;
+            ALTER TABLE master_opd ADD COLUMN IF NOT EXISTS longitude DOUBLE PRECISION;
+            ALTER TABLE master_opd ADD COLUMN IF NOT EXISTS radius_meter INTEGER NOT NULL DEFAULT 100;
+            ALTER TABLE data_pegawai ADD COLUMN IF NOT EXISTS opd_id INTEGER REFERENCES master_opd(id) ON DELETE SET NULL;
+            ALTER TABLE data_pegawai ADD COLUMN IF NOT EXISTS kode_unker VARCHAR(50);
+            ALTER TABLE data_pegawai ADD COLUMN IF NOT EXISTS nama_unit_kerja VARCHAR(255);
+            ALTER TABLE data_pegawai ADD COLUMN IF NOT EXISTS jabatan VARCHAR(500);
+            CREATE INDEX IF NOT EXISTS idx_master_opd_kategori ON master_opd(kategori_unit);
+            CREATE INDEX IF NOT EXISTS idx_data_pegawai_opd_id ON data_pegawai(opd_id);
+        """))
         db.session.commit()
 
         # Auto-seed default MasterJamKerja profiles if empty
