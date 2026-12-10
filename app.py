@@ -11,7 +11,7 @@ if _env_path.exists():
             _k, _v = _line.split("=", 1)
             os.environ.setdefault(_k.strip(), _v.strip())
 
-from flask import Flask
+from flask import Flask, request
 from flask_cors import CORS
 from api.routes import api_blueprint
 from config.config import TEMP_DIR
@@ -23,7 +23,37 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 os.makedirs(TEMP_DIR, exist_ok=True)
 
 app = Flask(__name__)
-CORS(app)
+
+# ── CORS Configuration (via environment variable CORS_ALLOWED_ORIGINS) ──
+# Contoh di .env server:
+#   CORS_ALLOWED_ORIGINS=https://asng-lintas.tangerangkab.my.id,http://127.0.0.1:5001,http://localhost:5001,http://127.0.0.1:5173,http://localhost:5173
+# Atau kosong / "*" untuk mengizinkan semua origin (aman karena auth memakai Bearer JWT).
+_raw_cors_origins = os.environ.get("CORS_ALLOWED_ORIGINS", "*").strip()
+if not _raw_cors_origins or _raw_cors_origins == "*":
+    _cors_origins = "*"
+else:
+    _cors_origins = [o.strip().rstrip("/") for o in _raw_cors_origins.split(",") if o.strip()]
+
+CORS(
+    app,
+    resources={
+        r"/api/*": {"origins": _cors_origins},
+        r"/static/*": {"origins": _cors_origins},
+    },
+    methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-Requested-With", "Accept", "Origin"],
+    expose_headers=["Content-Disposition"],
+    supports_credentials=False,
+    max_age=600,
+)
+
+
+@app.after_request
+def _add_pna_and_cors_headers(response):
+    # Mendukung Private Network Access (Chrome/Edge) saat frontend memanggil 127.0.0.1:5000
+    if request.headers.get("Access-Control-Request-Private-Network", "").lower() == "true":
+        response.headers["Access-Control-Allow-Private-Network"] = "true"
+    return response
 
 # ── PostgreSQL Connection ──
 # Di server: set environment variables DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD
