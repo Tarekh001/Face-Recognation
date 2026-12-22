@@ -359,3 +359,29 @@ class RosterJadwalShift(db.Model):
     __table_args__ = (
         db.UniqueConstraint('user_id', 'tanggal', name='uq_roster_user_tanggal'),
     )
+
+
+# 14. Tabel Vektor Embedding Wajah (Sentralisasi DB untuk Multi-Worker / Cloud)
+class FaceEmbedding(db.Model):
+    __tablename__ = 'face_embeddings'
+    id = db.Column(db.Integer, primary_key=True, autoincrement=True)
+    identity_key = db.Column(db.String(50), nullable=False, index=True)
+    display_name = db.Column(db.String(150), nullable=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users_asn.user_id', ondelete='CASCADE'), nullable=True, index=True)
+    non_asn_id = db.Column(db.Integer, db.ForeignKey('users_non_asn.non_asn_id', ondelete='CASCADE'), nullable=True, index=True)
+    source_scope = db.Column(db.String(20), nullable=False, default='primary')
+    pose_index = db.Column(db.Integer, nullable=False, default=0)
+    embedding_bytes = db.Column(db.LargeBinary, nullable=False)
+    embedding_dim = db.Column(db.Integer, nullable=False, default=512)
+    model_name = db.Column(db.String(64), nullable=False, default='keras_facenet_512')
+    source_type = db.Column(db.String(40), nullable=False, default='register')
+    photo_path = db.Column(db.String(500), nullable=True)
+    is_active = db.Column(db.Boolean, nullable=False, default=True)
+    created_at = db.Column(db.DateTime, default=get_wib_time, nullable=False)
+    updated_at = db.Column(db.DateTime, default=get_wib_time, onupdate=get_wib_time, nullable=False)
+
+    __table_args__ = (
+        db.UniqueConstraint('identity_key', 'source_scope', 'model_name', 'pose_index', name='uq_face_emb_identity_scope_model_pose'),
+        db.Index('idx_face_emb_lookup', 'source_scope', 'is_active', 'model_name', 'identity_key'),
+    )
+

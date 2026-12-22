@@ -68,6 +68,7 @@ app.config['SQLALCHEMY_DATABASE_URI'] = (
     f'postgresql+psycopg2://{_db_user}:{_db_pass}@{_db_host}:{_db_port}/{_db_name}'
 )
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {'pool_pre_ping': True}
 app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'dev-secret-key-ganti-di-server')
 
 db.init_app(app)
@@ -105,6 +106,30 @@ with app.app_context():
             ALTER TABLE data_pegawai ADD COLUMN IF NOT EXISTS jabatan VARCHAR(500);
             CREATE INDEX IF NOT EXISTS idx_master_opd_kategori ON master_opd(kategori_unit);
             CREATE INDEX IF NOT EXISTS idx_data_pegawai_opd_id ON data_pegawai(opd_id);
+        """))
+        db.session.execute(text("""
+            CREATE TABLE IF NOT EXISTS face_embeddings (
+                id SERIAL PRIMARY KEY,
+                identity_key VARCHAR(50) NOT NULL,
+                display_name VARCHAR(150),
+                user_id INTEGER REFERENCES users_asn(user_id) ON DELETE CASCADE,
+                non_asn_id INTEGER REFERENCES users_non_asn(non_asn_id) ON DELETE CASCADE,
+                source_scope VARCHAR(20) NOT NULL DEFAULT 'primary',
+                pose_index INTEGER NOT NULL DEFAULT 0,
+                embedding_bytes BYTEA NOT NULL,
+                embedding_dim INTEGER NOT NULL DEFAULT 512,
+                model_name VARCHAR(64) NOT NULL DEFAULT 'keras_facenet_512',
+                source_type VARCHAR(40) NOT NULL DEFAULT 'register',
+                photo_path VARCHAR(500),
+                is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                CONSTRAINT uq_face_emb_identity_scope_model_pose UNIQUE (identity_key, source_scope, model_name, pose_index)
+            );
+            CREATE INDEX IF NOT EXISTS idx_face_emb_lookup ON face_embeddings (source_scope, is_active, model_name, identity_key);
+            CREATE INDEX IF NOT EXISTS idx_face_emb_identity_key ON face_embeddings (identity_key);
+            CREATE INDEX IF NOT EXISTS idx_face_emb_user_id ON face_embeddings (user_id);
+            CREATE INDEX IF NOT EXISTS idx_face_emb_non_asn_id ON face_embeddings (non_asn_id);
         """))
         db.session.commit()
 

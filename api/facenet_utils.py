@@ -8,7 +8,24 @@ from PIL import Image, ImageOps
 from scipy.spatial.distance import cosine
 
 import threading
+import config.config as _app_config
 from api.embedding_cache import invalidate_embedding_cache
+
+EMBEDDING_STORAGE_MODE = getattr(
+    _app_config,
+    "EMBEDDING_STORAGE_MODE",
+    os.environ.get("EMBEDDING_STORAGE_MODE", "dual").strip().lower(),
+)
+if EMBEDDING_STORAGE_MODE not in ("disk", "dual", "db"):
+    EMBEDDING_STORAGE_MODE = "dual"
+
+ENABLE_STARTUP_EMBEDDING_SYNC = bool(
+    getattr(
+        _app_config,
+        "ENABLE_STARTUP_EMBEDDING_SYNC",
+        os.environ.get("ENABLE_STARTUP_EMBEDDING_SYNC", "false").lower() in ("1", "true", "yes"),
+    )
+)
 
 # ============================================
 # INISIALISASI MODEL (Satu kali saat startup)
@@ -479,44 +496,56 @@ def is_valid_image(file_storage):
 # ============================================
 # REGISTRASI WAJAH + GENERATE EMBEDDING
 # ============================================
-def register_user_and_generate_embeddings(person_nip, person_name, image_files):
+def register_user_and_generate_embeddings(person_nip, person_name, image_files, write_disk=None):
     """
     Menyimpan foto wajah dan menghasilkan embedding menggunakan
     pipeline MTCNN + FaceNet yang benar dengan square padding dan normalisasi L2.
     """
+    if write_disk is None:
+        write_disk = EMBEDDING_STORAGE_MODE in ("disk", "dual")
+
     curr_dir = os.getcwd()
     samples_dir = os.path.join(curr_dir, "samples")
     embeddings_dir = os.path.join(curr_dir, "samples_embedding")
 
-    person_sample_path = os.path.join(samples_dir, person_nip)
-    person_embedding_path = os.path.join(embeddings_dir, person_nip)
-
+    person_sample_path = os.path.join(samples_dir, str(person_nip))
     os.makedirs(person_sample_path, exist_ok=True)
-    os.makedirs(person_embedding_path, exist_ok=True)
 
     embeddings = []
+    photo_paths = []
     for i, image_file in enumerate(image_files):
         img_path = os.path.join(person_sample_path, f"{i}.jpg")
         image_file.save(img_path)
         embedding = get_embedding(img_path, allow_fallback=False)
         if embedding is not None:
             embeddings.append(embedding)
+            photo_paths.append(os.path.join("samples", str(person_nip), f"{i}.jpg"))
             print(f"   ✅ Foto {i+1}: Wajah terdeteksi, embedding berhasil dibuat")
         else:
             print(f"   ⚠️ Foto {i+1}: Wajah TIDAK terdeteksi, dilewati")
 
     if embeddings:
-        pkl_path = os.path.join(person_embedding_path, f"{person_nip}.pkl")
-        txt_path = os.path.join(person_embedding_path, f"{person_nip}.txt")
+        if write_disk:
+            person_embedding_path = os.path.join(embeddings_dir, str(person_nip))
+            os.makedirs(person_embedding_path, exist_ok=True)
+            pkl_path = os.path.join(person_embedding_path, f"{person_nip}.pkl")
+            txt_path = os.path.join(person_embedding_path, f"{person_nip}.txt")
 
-        with open(pkl_path, "wb") as f:
-            pickle.dump(embeddings, f)
-        with open(txt_path, "w", encoding="utf-8") as f:
-            f.write(f"[{person_nip}, {person_name}]\n")
+            with open(pkl_path, "wb") as f:
+                pickle.dump(embeddings, f)
+            with open(txt_path, "w", encoding="utf-8") as f:
+                f.write(f"[{person_nip}, {person_name}]\n")
 
-        invalidate_embedding_cache(person_nip)
-        print(f"   📦 {len(embeddings)}/{len(image_files)} embedding disimpan untuk {person_name}")
-        return {"message": f"{len(embeddings)} embeddings saved for {person_nip} (MTCNN pipeline)"}, 200
+            invalidate_embedding_cache(str(person_nip))
+            print(f"   📦 {len(embeddings)}/{len(image_files)} embedding disimpan untuk {person_name}")
+        else:
+            print(f"   📦 {len(embeddings)}/{len(image_files)} embedding diekstrak (DB-only) untuk {person_name}")
+
+        return {
+            "message": f"{len(embeddings)} embeddings extracted for {person_nip} (MTCNN pipeline)",
+            "embeddings": embeddings,
+            "photo_paths": photo_paths,
+        }, 200
     else:
         return {"error": "Tidak ada wajah yang terdeteksi di semua foto. Pastikan foto menampilkan wajah dengan jelas."}, 400
 
@@ -524,10 +553,13 @@ def register_user_and_generate_embeddings(person_nip, person_name, image_files):
 # ============================================
 # EMBEDDING MIGRATION / REFRESH HELPER
 # ============================================
-def refresh_user_embeddings(nip):
+def refresh_user_embeddings(nip, write_disk=None):
     """
-    Memperbarui file .pkl embedding untuk NIP tertentu langsung dari folder samples/<nip>.
+    Memperbarui embedding untuk NIP tertentu langsung dari folder samples/<nip>.
     """
+    if write_disk is None:
+        write_disk = EMBEDDING_STORAGE_MODE in ("disk", "dual")
+
     curr_dir = os.getcwd()
     sample_folder = os.path.join(curr_dir, "samples", str(nip))
     emb_folder = os.path.join(curr_dir, "samples_embedding", str(nip))
@@ -546,12 +578,15 @@ def refresh_user_embeddings(nip):
             new_embeddings.append(emb)
 
     if new_embeddings:
-        os.makedirs(emb_folder, exist_ok=True)
-        pkl_path = os.path.join(emb_folder, f"{nip}.pkl")
-        with open(pkl_path, "wb") as f:
-            pickle.dump(new_embeddings, f)
-        invalidate_embedding_cache(str(nip))
-        print(f"   🔄 [REFRESH] Berhasil memperbarui {len(new_embeddings)} embedding untuk {nip}")
+        if write_disk:
+            os.makedirs(emb_folder, exist_ok=True)
+            pkl_path = os.path.join(emb_folder, f"{nip}.pkl")
+            with open(pkl_path, "wb") as f:
+                pickle.dump(new_embeddings, f)
+            invalidate_embedding_cache(str(nip))
+            print(f"   🔄 [REFRESH] Berhasil memperbarui {len(new_embeddings)} embedding untuk {nip}")
+        else:
+            print(f"   🔄 [REFRESH] Berhasil mengekstrak {len(new_embeddings)} embedding untuk {nip} (DB-only)")
         return True
     return False
 
@@ -589,5 +624,6 @@ def _auto_refresh_active_users():
         print(f"⚠️ [AUTO-SYNC] Error refresh embedding: {e}")
 
 # Jalankan auto refresh di background thread agar tidak menahan startup
-threading.Thread(target=_auto_refresh_active_users, daemon=True).start()
+if ENABLE_STARTUP_EMBEDDING_SYNC:
+    threading.Thread(target=_auto_refresh_active_users, daemon=True).start()
 

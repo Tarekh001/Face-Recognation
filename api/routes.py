@@ -2,7 +2,6 @@ import uuid
 import os
 import json
 import time
-import pickle
 import math
 import jwt
 import shutil
@@ -29,6 +28,7 @@ from models import (
     PresensiKegiatan,
     MasterJamKerja,
     RosterJadwalShift,
+    FaceEmbedding,
 )
 from functools import wraps
 from flask import Blueprint, request, jsonify, Response
@@ -42,6 +42,8 @@ from api.facenet_utils import (
     register_user_and_generate_embeddings,
 )
 from api.embedding_cache import (
+    encode_embedding_bytes,
+    decode_embedding_bytes,
     get_embedding_cache,
     invalidate_embedding_cache,
 )
@@ -53,6 +55,8 @@ from config.config import (
     FACE_MEAN_THRESHOLD,
     FACE_MARGIN_GAP,
     FACE_OUTLIER_MIN_COHERENCE,
+    EMBEDDING_STORAGE_MODE,
+    EMBEDDING_MODEL_NAME,
 )
 from uuid import uuid4
 from datetime import datetime, timedelta, date as date_type, time as time_type
@@ -63,10 +67,134 @@ import holidays
 
 api_blueprint = Blueprint("api", __name__)
 SECRET_KEY = "diskominfo_tangerang_secret_key"
+
+
+def _db_fetch_embeddings(identity_keys, source_scope, model_name):
+    """Muat vektor biometrik aktif dari face_embeddings sebagai dict polos (tanpa objek ORM)."""
+    base_filters = [
+        FaceEmbedding.source_scope == source_scope,
+        FaceEmbedding.is_active.is_(True),
+        FaceEmbedding.model_name == model_name,
+    ]
+    order_cols = (
+        FaceEmbedding.identity_key.asc(),
+        FaceEmbedding.pose_index.asc(),
+        FaceEmbedding.id.asc(),
+    )
+
+    rows = []
+    if identity_keys is None:
+        rows = FaceEmbedding.query.filter(*base_filters).order_by(*order_cols).all()
+    else:
+        keys_list = [str(k) for k in identity_keys if k is not None]
+        if not keys_list:
+            return {}
+        chunk_size = 2000
+        for i in range(0, len(keys_list), chunk_size):
+            chunk = keys_list[i:i + chunk_size]
+            rows.extend(
+                FaceEmbedding.query.filter(
+                    *base_filters,
+                    FaceEmbedding.identity_key.in_(chunk),
+                ).order_by(*order_cols).all()
+            )
+
+    grouped = {}
+    for row in rows:
+        key = str(row.identity_key)
+        try:
+            vec = decode_embedding_bytes(row.embedding_bytes)
+        except Exception:
+            continue
+
+        entry = grouped.get(key)
+        row_name = (row.display_name or "").strip() or None
+        if entry is None:
+            entry = {
+                "nip": key,
+                "name": row_name,
+                "vectors": [],
+            }
+            grouped[key] = entry
+        elif not entry["name"] and row_name:
+            entry["name"] = row_name
+        entry["vectors"].append(vec)
+
+    missing_name_keys = [k for k, v in grouped.items() if not v["name"]]
+    if missing_name_keys:
+        name_map = {}
+        lookup_sources = (
+            (UserAsn.nip, UserAsn.nama_lengkap),
+            (UserNonAsn.nik, UserNonAsn.nama_lengkap),
+            (DataPegawai.nip, DataPegawai.nama_lengkap),
+        )
+        for key_col, name_col in lookup_sources:
+            still_missing = [k for k in missing_name_keys if k not in name_map]
+            if not still_missing:
+                break
+            for i in range(0, len(still_missing), 2000):
+                chunk = still_missing[i:i + 2000]
+                for id_val, nama_val in db.session.query(key_col, name_col).filter(key_col.in_(chunk)).all():
+                    if id_val and nama_val:
+                        name_map[str(id_val)] = nama_val
+        for key in missing_name_keys:
+            grouped[key]["name"] = name_map.get(key) or key
+
+    return {k: v for k, v in grouped.items() if v["vectors"]}
+
+
+def _replace_user_face_embeddings(
+    identity_key,
+    display_name,
+    embeddings,
+    photo_paths=None,
+    user_id=None,
+    non_asn_id=None,
+    source_type='register',
+    source_scope='primary',
+):
+    """Ganti baris face_embeddings untuk satu identitas di dalam transaksi aktif (tanpa commit)."""
+    key = str(identity_key)
+    FaceEmbedding.query.filter_by(
+        identity_key=key,
+        source_scope=source_scope,
+        model_name=EMBEDDING_MODEL_NAME,
+    ).delete(synchronize_session=False)
+
+    for idx, vec in enumerate(embeddings):
+        photo_path = photo_paths[idx] if (photo_paths is not None and idx < len(photo_paths)) else None
+        db.session.add(FaceEmbedding(
+            identity_key=key,
+            display_name=display_name,
+            user_id=user_id,
+            non_asn_id=non_asn_id,
+            source_scope=source_scope,
+            pose_index=idx,
+            embedding_bytes=encode_embedding_bytes(vec),
+            embedding_dim=512,
+            model_name=EMBEDDING_MODEL_NAME,
+            source_type=source_type,
+            photo_path=photo_path,
+            is_active=True,
+        ))
+    db.session.flush()
+
+
+def _remove_user_disk_face_dirs(person_id):
+    """Hapus folder samples/ dan samples_embedding/ untuk satu identitas secara aman."""
+    curr_dir = os.getcwd()
+    key = str(person_id)
+    for base_folder in ("samples", "samples_embedding"):
+        shutil.rmtree(os.path.join(curr_dir, base_folder, key), ignore_errors=True)
+
+
 _EMBEDDING_CACHE = get_embedding_cache(
     EMBEDDINGS_DIR,
     ADMIN_EMBEDDINGS_DIR,
     FACE_OUTLIER_MIN_COHERENCE,
+    storage_mode=EMBEDDING_STORAGE_MODE,
+    model_name=EMBEDDING_MODEL_NAME,
+    db_loader=_db_fetch_embeddings,
 )
 
 # ==========================================
@@ -609,6 +737,33 @@ def _match_face_multi_gate(
     )
 
 
+def _elapsed_ms(start_perf):
+    """Mengembalikan durasi elapsed sejak start_perf dalam milidetik (2 desimal)."""
+    return round((time.perf_counter() - start_perf) * 1000.0, 2)
+
+
+def _fmt_timing_ms(embed_ms=None, match_ms=None, total_ms=None):
+    """Format metrik kecepatan pencocokan wajah ke string log server (ms)."""
+    parts = []
+    if embed_ms is not None:
+        parts.append(f"Embed: {embed_ms:.2f} ms")
+    if match_ms is not None:
+        parts.append(f"Match: {match_ms:.2f} ms")
+    if total_ms is not None:
+        parts.append(f"Total: {total_ms:.2f} ms")
+    return " | ".join(parts)
+
+
+def _extract_score_pcts(match_res):
+    """Ekstrak persentase Centroid, Mean, Max, dan Margin Gap dari hasil multi-gate."""
+    top1 = match_res.get("top1")
+    cent_pct = float(round(top1["centroid"] * 100, 1)) if top1 else 0.0
+    mean_pct = float(round(top1["mean"] * 100, 1)) if top1 else 0.0
+    max_pct = float(round(top1["max"] * 100, 1)) if top1 else 0.0
+    gap_pct = float(round(match_res.get("margin_gap", 0.0) * 100, 1))
+    return cent_pct, mean_pct, max_pct, gap_pct
+
+
 def _lookup_identity_info(cand):
     """Melengkapi hasil skor pencocokan dengan identitas & OPD (read-only)."""
     if not cand:
@@ -696,7 +851,9 @@ def _handle_predict_identify_test():
         return jsonify({"error": "File type not allowed."}), 400
 
     image_path = os.path.join(TEMP_DIR, f"identify_{uuid4().hex}.jpg")
+    t_req = time.perf_counter()
     photo.save(image_path)
+    t_emb = time.perf_counter()
     try:
         test_embedding = get_embedding(image_path, allow_fallback=False)
     finally:
@@ -705,8 +862,14 @@ def _handle_predict_identify_test():
                 os.remove(image_path)
         except Exception:
             pass
+    embed_ms = _elapsed_ms(t_emb)
 
     if test_embedding is None:
+        total_ms = _elapsed_ms(t_req)
+        print(
+            f"\n🔴 [IDENTIFY-TEST] [MODE:{EMBEDDING_STORAGE_MODE}] NO_FACE_DETECTED | "
+            f"Kecepatan: {_fmt_timing_ms(embed_ms=embed_ms, total_ms=total_ms)}\n"
+        )
         return jsonify({
             "error": "NO_FACE_DETECTED",
             "message": "Wajah tidak terdeteksi dengan jelas.",
@@ -734,7 +897,7 @@ def _handle_predict_identify_test():
         margin_gap=FACE_MARGIN_GAP,
         require_margin=True,
     )
-    match_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    match_ms = _elapsed_ms(t0)
 
     top1_info = _lookup_identity_info(match_res["top1"])
     top2_info = _lookup_identity_info(match_res["top2"])
@@ -749,6 +912,7 @@ def _handle_predict_identify_test():
         f"Uji identifikasi wajah ({scope}): matched={match_res['matched']}, reason={match_res['reason']}, top1={best_nip} ({top1_pct}%)",
         target_record_id=best_nip,
     )
+    total_ms = _elapsed_ms(t_req)
 
     gap_val = round(float(match_res["margin_gap"]), 4)
     gap_pct = round(gap_val * 100, 2)
@@ -764,16 +928,26 @@ def _handle_predict_identify_test():
     else:
         ringkasan = f"DITOLAK ({match_res['reason']}): Tidak ada kandidat yang dievaluasi."
 
+    status_icon = "🟢" if match_res["matched"] else "🔴"
+    print(
+        f"\n{status_icon} [IDENTIFY-TEST] [MODE:{EMBEDDING_STORAGE_MODE}] {ringkasan} | "
+        f"Evaluated: {match_res['evaluated']} ({scope})\n"
+        f"   ↳ Kecepatan: {_fmt_timing_ms(embed_ms=embed_ms, match_ms=match_ms, total_ms=total_ms)}\n"
+    )
+
     payload = {
         "status": "COCOK" if match_res["matched"] else "DITOLAK",
         "ringkasan": ringkasan,
         "matched": match_res["matched"],
         "reason": match_res["reason"],
         "mode": "identify_test",
+        "storage_mode": EMBEDDING_STORAGE_MODE,
         "read_only": True,
         "scope": scope,
         "evaluated": match_res["evaluated"],
+        "embed_ms": embed_ms,
         "match_ms": match_ms,
+        "total_ms": total_ms,
         "margin_gap": gap_val,
         "thresholds": {
             "centroid": THRESHOLD,
@@ -799,9 +973,10 @@ def _handle_predict_identify_test():
             "============================================================",
             "HASIL UJI IDENTIFIKASI WAJAH (READ-ONLY)",
             "============================================================",
-            f"Status     : {payload['status']} ({payload['reason']})",
+            f"Status     : {payload['status']} ({payload['reason']}) [Mode: {EMBEDDING_STORAGE_MODE}]",
             f"Ringkasan  : {ringkasan}",
-            f"Scope      : {scope} ({payload['evaluated']} kandidat, {match_ms} ms)",
+            f"Scope      : {scope} ({payload['evaluated']} kandidat)",
+            f"Kecepatan  : {_fmt_timing_ms(embed_ms=embed_ms, match_ms=match_ms, total_ms=total_ms)}",
             f"Margin Gap : {gap_pct}% (min {min_gap_pct}% | threshold centroid={THRESHOLD}, mean={FACE_MEAN_THRESHOLD})",
             "------------------------------------------------------------",
             _fmt_cand("TOP 1", top1_info),
@@ -829,6 +1004,8 @@ def predict():
     if 'photo' not in request.files:
         return jsonify({"error": "Image file is required"}), 400
 
+    t_req = time.perf_counter()
+
     # ── GLOBAL DEVICE INTERCEPTOR ── (di awal fungsi)
     device_klien_sn = request.form.get("device_sn", "WEB_APP_01")
     device = Device.query.get(device_klien_sn)
@@ -846,7 +1023,9 @@ def predict():
     image_path = os.path.join(TEMP_DIR, temp_filename)
     photo.save(image_path)
 
+    t_emb = time.perf_counter()
     test_embedding = get_embedding(image_path, allow_fallback=False)
+    embed_ms = _elapsed_ms(t_emb)
 
     if test_embedding is None:
         try:
@@ -854,12 +1033,18 @@ def predict():
                 os.remove(image_path)
         except Exception:
             pass
+        total_ms = _elapsed_ms(t_req)
+        print(
+            f"\n🔴 [FACE-AI] [MODE:{EMBEDDING_STORAGE_MODE}] NO_FACE_DETECTED | Device: {device_klien_sn} | "
+            f"Kecepatan: {_fmt_timing_ms(embed_ms=embed_ms, total_ms=total_ms)}\n"
+        )
         return jsonify({
             "error": "NO_FACE_DETECTED",
             "message": "Wajah tidak terdeteksi dengan jelas. Posisikan wajah tegak menghadap kamera."
         }), 400
 
     candidate_ids = _get_opd_candidate_ids(device.opd_id)
+    t_match = time.perf_counter()
     match_res = _match_face_multi_gate(
         test_embedding,
         candidate_ids=candidate_ids,
@@ -868,14 +1053,15 @@ def predict():
         margin_gap=FACE_MARGIN_GAP,
         require_margin=True,
     )
+    match_ms = _elapsed_ms(t_match)
     top1 = match_res["top1"]
     top2 = match_res["top2"]
     best_nip = top1["nip"] if top1 else "unknown"
     best_name = top1["name"] if top1 else "unknown"
     best_similarity = top1["centroid"] if top1 else 0.0
+    similarity_pct, mean_pct, max_pct, gap_pct = _extract_score_pcts(match_res)
 
     if match_res["matched"] and best_nip != "unknown":
-        similarity_pct = float(round(best_similarity * 100, 1))
         user = UserAsn.query.filter_by(nip=best_nip).first() or UserNonAsn.query.filter_by(nik=best_nip).first()
         if user:
             is_non_asn_user = isinstance(user, UserNonAsn)
@@ -884,13 +1070,23 @@ def predict():
                 try:
                     if os.path.exists(image_path): os.remove(image_path)
                 except Exception: pass
-                print(f"\n🟡 [FACE-AI] PENDING: {user.nama_lengkap} (ID: {best_nip}) | Similarity: {similarity_pct}% | Menunggu persetujuan Admin")
+                total_ms = _elapsed_ms(t_req)
+                print(
+                    f"\n🟡 [FACE-AI] [MODE:{EMBEDDING_STORAGE_MODE}] PENDING: {user.nama_lengkap} (ID: {best_nip}) | "
+                    f"Centroid: {similarity_pct}% | Mean: {mean_pct}% | Max: {max_pct}% | Gap: {gap_pct}% | "
+                    f"Kecepatan: {_fmt_timing_ms(embed_ms, match_ms, total_ms)}\n"
+                )
                 return jsonify({"error": "Akun Anda sedang menunggu persetujuan Admin."}), 403
             if user.approval_status == 'rejected':
                 try:
                     if os.path.exists(image_path): os.remove(image_path)
                 except Exception: pass
-                print(f"\n🔴 [FACE-AI] REJECTED: {user.nama_lengkap} (ID: {best_nip}) | Registrasi ditolak oleh Admin")
+                total_ms = _elapsed_ms(t_req)
+                print(
+                    f"\n🔴 [FACE-AI] [MODE:{EMBEDDING_STORAGE_MODE}] REJECTED: {user.nama_lengkap} (ID: {best_nip}) | "
+                    f"Centroid: {similarity_pct}% | Mean: {mean_pct}% | Max: {max_pct}% | "
+                    f"Kecepatan: {_fmt_timing_ms(embed_ms, match_ms, total_ms)}\n"
+                )
                 return jsonify({"error": "Registrasi Anda telah ditolak oleh Admin."}), 403
 
             # Isolasi OPD untuk Non-ASN (Non-ASN hanya boleh absen di perangkat OPD-nya sendiri)
@@ -898,6 +1094,12 @@ def predict():
                 try:
                     if os.path.exists(image_path): os.remove(image_path)
                 except Exception: pass
+                total_ms = _elapsed_ms(t_req)
+                print(
+                    f"\n🟡 [FACE-AI] [MODE:{EMBEDDING_STORAGE_MODE}] OPD_MISMATCH: {user.nama_lengkap} (ID: {best_nip}) | "
+                    f"Centroid: {similarity_pct}% | Device: {device_klien_sn} | "
+                    f"Kecepatan: {_fmt_timing_ms(embed_ms, match_ms, total_ms)}\n"
+                )
                 return jsonify({
                     "error": "OPDMismatch",
                     "message": "Tenaga Non-ASN hanya dapat melakukan presensi pada perangkat Kiosk instansinya sendiri."
@@ -962,7 +1164,13 @@ def predict():
                     try:
                         if os.path.exists(image_path): os.remove(image_path)
                     except Exception: pass
-                    print(f"\n🚫 [PREDICT] DITOLAK — {hol_label} | Pegawai: {user.nama_lengkap} (Shift: {active_shift['nama_shift']}, abaikan_libur=False)")
+                    total_ms = _elapsed_ms(t_req)
+                    print(
+                        f"\n🚫 [PREDICT] [MODE:{EMBEDDING_STORAGE_MODE}] DITOLAK — {hol_label} | "
+                        f"Pegawai: {user.nama_lengkap} (ID: {best_nip}) | Centroid: {similarity_pct}% | "
+                        f"Shift: {active_shift['nama_shift']} (abaikan_libur=False) | "
+                        f"Kecepatan: {_fmt_timing_ms(embed_ms, match_ms, total_ms)}\n"
+                    )
                     return jsonify({
                         "error": f"Presensi ditolak: {hol_label}.",
                         "reason": hol_reason,
@@ -980,7 +1188,12 @@ def predict():
                     try:
                         if os.path.exists(image_path): os.remove(image_path)
                     except Exception: pass
-                    print(f"\n🟡 [FACE-AI] OUT OF HOURS: {user.nama_lengkap} (ID: {best_nip}) | Shift: {active_shift['nama_shift']} | Waktu: {now.strftime('%H:%M:%S')}")
+                    total_ms = _elapsed_ms(t_req)
+                    print(
+                        f"\n🟡 [FACE-AI] [MODE:{EMBEDDING_STORAGE_MODE}] OUT OF HOURS: {user.nama_lengkap} (ID: {best_nip}) | "
+                        f"Centroid: {similarity_pct}% | Shift: {active_shift['nama_shift']} | Waktu: {now.strftime('%H:%M:%S')} | "
+                        f"Kecepatan: {_fmt_timing_ms(embed_ms, match_ms, total_ms)}\n"
+                    )
                     return jsonify({
                         "message": (
                             f"Maaf {user.nama_lengkap}, sekarang di luar jam presensi {active_shift['nama_shift']} "
@@ -1003,7 +1216,12 @@ def predict():
                 status_label = "Masuk" if status_absen == "IN" else "Pulang"
                 waktu_sebelumnya = existing_log.waktu_scan.strftime("%H:%M:%S") if existing_log.waktu_scan else "-"
                 tgl_str = tanggal_tugas.strftime("%d-%m-%Y")
-                print(f"\n🟡 [FACE-AI] DUPLICATE: {user.nama_lengkap} (ID: {best_nip}) | Centroid: {similarity_pct}% | Sudah {status_absen} untuk {tanggal_tugas}\n")
+                total_ms = _elapsed_ms(t_req)
+                print(
+                    f"\n🟡 [FACE-AI] [MODE:{EMBEDDING_STORAGE_MODE}] DUPLICATE: {user.nama_lengkap} (ID: {best_nip}) | "
+                    f"Centroid: {similarity_pct}% | Mean: {mean_pct}% | Max: {max_pct}% | Sudah {status_absen} untuk {tanggal_tugas}\n"
+                    f"   ↳ Kecepatan: {_fmt_timing_ms(embed_ms, match_ms, total_ms)}\n"
+                )
                 return jsonify({
                     "error": "DUPLICATE_ATTENDANCE",
                     "is_duplicate": True,
@@ -1079,12 +1297,16 @@ def predict():
                 except Exception as spot_err:
                     print(f"⚠️ [SPOT-SYNC] Peringatan sinkronisasi SPOT: {spot_err}")
 
-            mean_pct = round(top1["mean"] * 100, 1) if top1 else 0.0
-            gap_pct = round(match_res["margin_gap"] * 100, 1)
             late_info = f" | Terlambat: {keterlambatan_menit} menit" if status_kehadiran == "LATE" else ""
             sync_tag = " [OFFLINE-SYNC]" if is_offline_sync else ""
-            print(f"\n🟢 [FACE-AI]{sync_tag} MATCH: {best_name} (NIP: {best_nip}) | Shift: {active_shift['nama_shift']} (Tugas: {tanggal_tugas}) | Centroid: {similarity_pct}% | Mean: {mean_pct}% | Gap: {gap_pct}% | Evaluated: {match_res['evaluated']} | Status: {status_absen} | {status_kehadiran}{late_info}")
-            print(f"   ↳ Waktu: {now.strftime('%H:%M:%S')} | Device: {device_klien_sn} | AttendanceID: {attendance_id} | Foto: {foto_url or '-'}\n")
+            total_ms = _elapsed_ms(t_req)
+            print(
+                f"\n🟢 [FACE-AI]{sync_tag} [MODE:{EMBEDDING_STORAGE_MODE}] MATCH: {best_name} (NIP: {best_nip}) | "
+                f"Shift: {active_shift['nama_shift']} (Tugas: {tanggal_tugas}) | "
+                f"Centroid: {similarity_pct}% | Mean: {mean_pct}% | Max: {max_pct}% | Gap: {gap_pct}% | "
+                f"Evaluated: {match_res['evaluated']} | Status: {status_absen} | {status_kehadiran}{late_info}\n"
+                f"   ↳ Kecepatan: {_fmt_timing_ms(embed_ms, match_ms, total_ms)} | Waktu: {now.strftime('%H:%M:%S')} | Device: {device_klien_sn} | AttendanceID: {attendance_id} | Foto: {foto_url or '-'}\n"
+            )
             
             return jsonify({
                 "nip": best_nip,
@@ -1105,10 +1327,14 @@ def predict():
             os.remove(image_path)
     except Exception:
         pass
-    similarity_pct = float(round(best_similarity * 100, 1))
-    mean_pct = float(round(top1["mean"] * 100, 1)) if top1 else 0.0
-    gap_pct = float(round(match_res["margin_gap"] * 100, 1))
-    print(f"\n🔴 [FACE-AI] UNKNOWN FACE ({match_res['reason']}) | Centroid: {similarity_pct}% (Min: {round(THRESHOLD * 100, 1)}%) | Mean: {mean_pct}% (Min: {round(FACE_MEAN_THRESHOLD * 100, 1)}%) | Gap: {gap_pct}% (Min: {round(FACE_MARGIN_GAP * 100, 1)}%) | Evaluated: {match_res['evaluated']}")
+    total_ms = _elapsed_ms(t_req)
+    print(
+        f"\n🔴 [FACE-AI] [MODE:{EMBEDDING_STORAGE_MODE}] UNKNOWN FACE ({match_res['reason']}) | "
+        f"Centroid: {similarity_pct}% (Min: {round(THRESHOLD * 100, 1)}%) | "
+        f"Mean: {mean_pct}% (Min: {round(FACE_MEAN_THRESHOLD * 100, 1)}%) | Max: {max_pct}% | "
+        f"Gap: {gap_pct}% (Min: {round(FACE_MARGIN_GAP * 100, 1)}%) | Evaluated: {match_res['evaluated']}\n"
+        f"   ↳ Kecepatan: {_fmt_timing_ms(embed_ms, match_ms, total_ms)}"
+    )
     if top1:
         print(f"   ↳ Top1: {top1['name']} ({top1['nip']})")
     if top2:
@@ -1144,6 +1370,8 @@ def predict_unlock():
     if 'photo' not in request.files:
         return jsonify({"error": "Foto wajah wajib disertakan."}), 400
 
+    t_req = time.perf_counter()
+
     device_sn = request.form.get('device_sn', '')
     if not device_sn:
         return jsonify({"error": "Device SN wajib disertakan."}), 400
@@ -1165,7 +1393,9 @@ def predict_unlock():
     image_path = os.path.join(TEMP_DIR, temp_filename)
     photo.save(image_path)
 
+    t_emb = time.perf_counter()
     test_embedding = get_embedding(image_path, allow_fallback=False)
+    embed_ms = _elapsed_ms(t_emb)
     try:
         if os.path.exists(image_path):
             os.remove(image_path)
@@ -1173,6 +1403,11 @@ def predict_unlock():
         pass
 
     if test_embedding is None:
+        total_ms = _elapsed_ms(t_req)
+        print(
+            f"\n🔴 [UNLOCK] [MODE:{EMBEDDING_STORAGE_MODE}] NO_FACE_DETECTED | Device: {device_sn} | "
+            f"Kecepatan: {_fmt_timing_ms(embed_ms=embed_ms, total_ms=total_ms)}\n"
+        )
         return jsonify({"error": "Wajah tidak terdeteksi. Pastikan wajah terlihat jelas."}), 400
 
     # --- Cari kecocokan HANYA di antara Admin yang berhak meng-unlock device ini ---
@@ -1183,6 +1418,7 @@ def predict_unlock():
         )
     eligible_admins = {u.nip: u for u in admin_query.all() if u.nip}
 
+    t_match = time.perf_counter()
     match_res = _match_face_multi_gate(
         test_embedding,
         candidate_ids=list(eligible_admins.keys()),
@@ -1192,25 +1428,32 @@ def predict_unlock():
         require_margin=False,
         allow_admin_dir_fallback=True,
     )
+    match_ms = _elapsed_ms(t_match)
     top1 = match_res["top1"]
     best_nip = top1["nip"] if top1 else "unknown"
     best_name = eligible_admins[best_nip].nama_lengkap if best_nip in eligible_admins else "unknown"
-    best_similarity = top1["centroid"] if top1 else 0.0
-    similarity_pct = float(round(best_similarity * 100, 1))
+    similarity_pct, mean_pct, max_pct, _gap_pct = _extract_score_pcts(match_res)
+    total_ms = _elapsed_ms(t_req)
 
     # --- Threshold Check ---
     if not match_res["matched"] or best_nip not in eligible_admins:
         print(
-            f"\n🔒 [UNLOCK] GAGAL ({match_res['reason']}) | Centroid: {similarity_pct}% "
-            f"(Closest: {best_name} / {best_nip}) | Evaluated: {match_res['evaluated']}/{len(eligible_admins)} "
-            f"| Device: {device_sn} (OPD: {device.opd_id})"
+            f"\n🔒 [UNLOCK] [MODE:{EMBEDDING_STORAGE_MODE}] GAGAL ({match_res['reason']}) | "
+            f"Centroid: {similarity_pct}% | Mean: {mean_pct}% | Max: {max_pct}% | "
+            f"Closest: {best_name} ({best_nip}) | Evaluated: {match_res['evaluated']}/{len(eligible_admins)} | "
+            f"Device: {device_sn} (OPD: {device.opd_id})\n"
+            f"   ↳ Kecepatan: {_fmt_timing_ms(embed_ms, match_ms, total_ms)}\n"
         )
         return jsonify({"unlock": False, "error": "Wajah Admin tidak dikenali atau di bawah batas kemiripan."}), 401
 
     # User sudah dipastikan eligible admin dari query di atas
     user = eligible_admins[best_nip]
     if user.role == 'super_admin':
-        print(f"\n🔓 [UNLOCK] OK — Super Admin: {user.nama_lengkap} | Similarity: {similarity_pct}% | Device: {device_sn}")
+        print(
+            f"\n🔓 [UNLOCK] [MODE:{EMBEDDING_STORAGE_MODE}] OK - Super Admin: {user.nama_lengkap} ({user.nip}) | "
+            f"Centroid: {similarity_pct}% | Mean: {mean_pct}% | Max: {max_pct}% | Device: {device_sn}\n"
+            f"   ↳ Kecepatan: {_fmt_timing_ms(embed_ms, match_ms, total_ms)}\n"
+        )
         return jsonify({
             "unlock": True,
             "role": "super_admin",
@@ -1221,7 +1464,11 @@ def predict_unlock():
 
     if user.role == 'admin_opd':
         opd_name = user.opd.nama_opd if user.opd else "-"
-        print(f"\n🔓 [UNLOCK] OK — Admin OPD: {user.nama_lengkap} ({opd_name}) | Similarity: {similarity_pct}% | Device: {device_sn}")
+        print(
+            f"\n🔓 [UNLOCK] [MODE:{EMBEDDING_STORAGE_MODE}] OK - Admin OPD: {user.nama_lengkap} ({user.nip} | {opd_name}) | "
+            f"Centroid: {similarity_pct}% | Mean: {mean_pct}% | Max: {max_pct}% | Device: {device_sn}\n"
+            f"   ↳ Kecepatan: {_fmt_timing_ms(embed_ms, match_ms, total_ms)}\n"
+        )
         return jsonify({
             "unlock": True,
             "role": "admin_opd",
@@ -1231,7 +1478,10 @@ def predict_unlock():
             "similarity": similarity_pct,
         }), 200
 
-    print(f"\n🔒 [UNLOCK] DITOLAK — {user.nama_lengkap} bukan Admin | Device: {device_sn}")
+    print(
+        f"\n🔒 [UNLOCK] [MODE:{EMBEDDING_STORAGE_MODE}] DITOLAK - {user.nama_lengkap} ({user.nip}) bukan Admin | "
+        f"Device: {device_sn} | Kecepatan: {_fmt_timing_ms(embed_ms, match_ms, total_ms)}\n"
+    )
     return jsonify({"unlock": False, "error": "Akses khusus Admin."}), 403
 
 # ==========================================
@@ -1904,8 +2154,19 @@ def delete_user(current_user, id):
     target_tbl = "users_non_asn" if is_na else "users_asn"
     label = "Non-ASN" if is_na else "ASN"
 
+    FaceEmbedding.query.filter_by(identity_key=str(identitas)).delete(synchronize_session=False)
     db.session.delete(user_to_delete)
-    catat_audit(current_user.id, "DELETE_USER", target_tbl, f"Menghapus {label} {nama_pegawai} ({identitas})", target_record_id=str(identitas))
+    catat_audit(
+        current_user.id,
+        "DELETE_USER",
+        target_tbl,
+        f"Menghapus {label} {nama_pegawai} ({identitas})",
+        target_record_id=str(identitas),
+        auto_commit=False,
+    )
+    db.session.commit()
+    _remove_user_disk_face_dirs(str(identitas))
+    invalidate_embedding_cache(str(identitas))
 
     return jsonify({"message": f"{label} {nama_pegawai} berhasil dihapus!"}), 200
 
@@ -1925,23 +2186,45 @@ def _handle_biometric_reregistration(existing_user, target_opd, files, actor_id,
              Status approval langsung 'approved' (langsung aktif untuk presensi).
     """
     person_nip = existing_user.nip
+    is_na = isinstance(existing_user, UserNonAsn)
+    user_id_val = None if is_na else existing_user.id
+    non_asn_id_val = existing_user.id if is_na else None
+    write_disk = (EMBEDDING_STORAGE_MODE in ('disk', 'dual'))
     confirm_reregister = request.form.get('confirm_reregister', '').lower() in ('true', '1')
-    curr_dir = os.getcwd()
-    pkl_path = os.path.join(curr_dir, "samples_embedding", person_nip, f"{person_nip}.pkl")
 
-    # Jika file embedding belum ada sama sekali di sistem (misal data diimpor tanpa foto)
-    if not os.path.exists(pkl_path):
-        result, status = register_user_and_generate_embeddings(person_nip, existing_user.nama_lengkap, files)
+    known_embeddings = _EMBEDDING_CACHE.get_user_embeddings(person_nip)
+
+    # Jika embedding belum ada sama sekali di sistem (misal data diimpor tanpa foto)
+    if not known_embeddings:
+        result, status = register_user_and_generate_embeddings(
+            person_nip,
+            existing_user.nama_lengkap,
+            files,
+            write_disk=write_disk,
+        )
         if status != 200:
             return jsonify(result), status
         existing_user.is_face_registered = True
         existing_user.approval_status = 'approved'
+        if EMBEDDING_STORAGE_MODE in ('dual', 'db'):
+            _replace_user_face_embeddings(
+                identity_key=person_nip,
+                display_name=existing_user.nama_lengkap,
+                embeddings=result['embeddings'],
+                photo_paths=result.get('photo_paths'),
+                user_id=user_id_val,
+                non_asn_id=non_asn_id_val,
+                source_type=f'reregister_{source}',
+                source_scope='primary',
+            )
         catat_audit(
             existing_user.id or actor_id or 1, "ENROLL_FACE_FIRST", "users",
             f"Perekaman wajah perdana {existing_user.nama_lengkap} (NIP: {person_nip}) via {source}",
-            target_record_id=person_nip
+            target_record_id=person_nip,
+            auto_commit=False,
         )
         db.session.commit()
+        invalidate_embedding_cache(person_nip)
         return jsonify({
             "message": f"Wajah perdana berhasil direkam untuk {existing_user.nama_lengkap} dan langsung aktif!",
             "nip": person_nip,
@@ -1961,9 +2244,6 @@ def _handle_biometric_reregistration(existing_user, target_opd, files, actor_id,
 
     if test_emb is None:
         return jsonify({"error": "Wajah tidak terdeteksi pada foto pendaftaran. Pastikan wajah terlihat jelas dan tegak."}), 400
-
-    with open(pkl_path, "rb") as f:
-        known_embeddings = pickle.load(f)
 
     # Ambang batas verifikasi identitas re-registrasi: 0.70 (70.0%)
     similarity = compare_faces(test_emb, known_embeddings, 0.70, candidates)
@@ -1987,27 +2267,39 @@ def _handle_biometric_reregistration(existing_user, target_opd, files, actor_id,
         }), 200
 
     # TAHAP 2: Pengguna sudah konfirmasi -> Eksekusi pembaruan sampel & embedding
-    old_embedding_dir = os.path.join(curr_dir, "samples_embedding", person_nip)
-    old_samples_dir = os.path.join(curr_dir, "samples", person_nip)
-    if os.path.exists(old_embedding_dir):
-        shutil.rmtree(old_embedding_dir)
-        invalidate_embedding_cache(person_nip)
-    if os.path.exists(old_samples_dir):
-        shutil.rmtree(old_samples_dir)
+    _remove_user_disk_face_dirs(person_nip)
 
-    result, status = register_user_and_generate_embeddings(person_nip, existing_user.nama_lengkap, files)
+    result, status = register_user_and_generate_embeddings(
+        person_nip,
+        existing_user.nama_lengkap,
+        files,
+        write_disk=write_disk,
+    )
     if status != 200:
         return jsonify(result), status
 
     existing_user.is_face_registered = True
     existing_user.approval_status = 'approved'  # Langsung aktif
+    if EMBEDDING_STORAGE_MODE in ('dual', 'db'):
+        _replace_user_face_embeddings(
+            identity_key=person_nip,
+            display_name=existing_user.nama_lengkap,
+            embeddings=result['embeddings'],
+            photo_paths=result.get('photo_paths'),
+            user_id=user_id_val,
+            non_asn_id=non_asn_id_val,
+            source_type=f'reregister_{source}',
+            source_scope='primary',
+        )
 
     catat_audit(
         existing_user.id or actor_id or 1, "RE_REGISTER_FACE_KIOSK", "users",
         f"Re-registrasi wajah {existing_user.nama_lengkap} (NIP: {person_nip}) via {source} (kemiripan terverifikasi: {similarity_pct}%)",
-        target_record_id=person_nip
+        target_record_id=person_nip,
+        auto_commit=False,
     )
     db.session.commit()
+    invalidate_embedding_cache(person_nip)
 
     print(f"✅ [RE-REGISTER] SUKSES: Wajah {existing_user.nama_lengkap} ({person_nip}) diperbarui via {source} & langsung aktif.")
     return jsonify({
@@ -2023,9 +2315,7 @@ def _handle_biometric_reregistration(existing_user, target_opd, files, actor_id,
 
 def _cleanup_orphan_face_files(person_id):
     """Hapus folder samples/ dan samples_embedding/ jika insert user baru ke DB gagal."""
-    curr_dir = os.getcwd()
-    for base_folder in ("samples", "samples_embedding"):
-        shutil.rmtree(os.path.join(curr_dir, base_folder, str(person_id)), ignore_errors=True)
+    _remove_user_disk_face_dirs(person_id)
     invalidate_embedding_cache(str(person_id))
 
 
@@ -2063,7 +2353,13 @@ def _process_registration(person_nip, person_name, files, target_opd_id, source,
                 return jsonify({"error": "Gagal: NIK ini sudah terdaftar di instansi lain."}), 400
 
         # Generate face embeddings
-        result, status = register_user_and_generate_embeddings(person_nip, person_name, files)
+        write_disk = (EMBEDDING_STORAGE_MODE in ('disk', 'dual'))
+        result, status = register_user_and_generate_embeddings(
+            person_nip,
+            person_name,
+            files,
+            write_disk=write_disk,
+        )
         if status != 200:
             return jsonify(result), status
 
@@ -2076,6 +2372,19 @@ def _process_registration(person_nip, person_name, files, target_opd_id, source,
                 approval_status=initial_approval
             )
             db.session.add(new_user)
+            db.session.flush()
+
+            if EMBEDDING_STORAGE_MODE in ('dual', 'db'):
+                _replace_user_face_embeddings(
+                    identity_key=person_nip,
+                    display_name=person_name,
+                    embeddings=result['embeddings'],
+                    photo_paths=result.get('photo_paths'),
+                    user_id=None,
+                    non_asn_id=new_user.id,
+                    source_type=f'register_{source}',
+                    source_scope='primary',
+                )
 
             if actor_id:
                 catat_audit(
@@ -2085,6 +2394,7 @@ def _process_registration(person_nip, person_name, files, target_opd_id, source,
                     auto_commit=False
                 )
             db.session.commit()
+            invalidate_embedding_cache(person_nip)
         except IntegrityError as e:
             db.session.rollback()
             _cleanup_orphan_face_files(person_nip)
@@ -2119,7 +2429,13 @@ def _process_registration(person_nip, person_name, files, target_opd_id, source,
     # CONDITION A: User Baru (Belum ada di tabel users_asn)
     # =============================================
     if not existing_user:
-        result, status = register_user_and_generate_embeddings(person_nip, person_name, files)
+        write_disk = (EMBEDDING_STORAGE_MODE in ('disk', 'dual'))
+        result, status = register_user_and_generate_embeddings(
+            person_nip,
+            person_name,
+            files,
+            write_disk=write_disk,
+        )
         if status != 200:
             return jsonify(result), status
 
@@ -2134,7 +2450,7 @@ def _process_registration(person_nip, person_name, files, target_opd_id, source,
                 approval_status=initial_approval
             )
             db.session.add(new_user)
-            db.session.flush()  # Pastikan row users_asn sudah ter-insert sebelum UserAksesOpd merujuk FK users_asn.nip
+            db.session.flush()  # Pastikan row users_asn sudah ter-insert sebelum UserAksesOpd & FaceEmbedding merujuk FK users_asn.user_id
 
             akses_baru = UserAksesOpd(
                 user_nip=new_user.nip,
@@ -2142,6 +2458,18 @@ def _process_registration(person_nip, person_name, files, target_opd_id, source,
                 approval_status=initial_approval
             )
             db.session.add(akses_baru)
+
+            if EMBEDDING_STORAGE_MODE in ('dual', 'db'):
+                _replace_user_face_embeddings(
+                    identity_key=person_nip,
+                    display_name=person_name,
+                    embeddings=result['embeddings'],
+                    photo_paths=result.get('photo_paths'),
+                    user_id=new_user.id,
+                    non_asn_id=None,
+                    source_type=f'register_{source}',
+                    source_scope='primary',
+                )
 
             if actor_id:
                 catat_audit(
@@ -2151,6 +2479,7 @@ def _process_registration(person_nip, person_name, files, target_opd_id, source,
                     auto_commit=False
                 )
             db.session.commit()
+            invalidate_embedding_cache(person_nip)
         except IntegrityError as e:
             db.session.rollback()
             _cleanup_orphan_face_files(person_nip)
@@ -2344,6 +2673,11 @@ def update_user_profile(current_user, nip):
             if pegawai:
                 pegawai.nama_lengkap = new_name
 
+        FaceEmbedding.query.filter_by(identity_key=nip).update(
+            {'display_name': new_name},
+            synchronize_session=False,
+        )
+
     # --- Update OPD ---
     new_opd_id = request.form.get('opd_id', type=int)
     if new_opd_id and new_opd_id != user.opd_id:
@@ -2367,30 +2701,38 @@ def update_user_profile(current_user, nip):
             if not allowed_file(file.filename) or not is_valid_image(file):
                 return jsonify({"error": "File foto tidak valid. Gunakan format PNG/JPG/JPEG."}), 400
 
-        curr_dir = os.getcwd()
-        old_embedding_dir = os.path.join(curr_dir, "samples_embedding", nip)
-        old_samples_dir = os.path.join(curr_dir, "samples", nip)
-
-        if os.path.exists(old_embedding_dir):
-            shutil.rmtree(old_embedding_dir)
-            invalidate_embedding_cache(nip)
-            print(f"   🗑️ Embedding lama untuk {nip} dihapus.")
-        if os.path.exists(old_samples_dir):
-            shutil.rmtree(old_samples_dir)
-            print(f"   🗑️ Sample foto lama untuk {nip} dihapus.")
+        _remove_user_disk_face_dirs(nip)
 
         display_name = new_name or user.nama_lengkap
-        result, status = register_user_and_generate_embeddings(nip, display_name, files)
+        write_disk = (EMBEDDING_STORAGE_MODE in ('disk', 'dual'))
+        result, status = register_user_and_generate_embeddings(
+            nip,
+            display_name,
+            files,
+            write_disk=write_disk,
+        )
         if status != 200:
             return jsonify(result), status
 
         user.is_face_registered = True
+        if EMBEDDING_STORAGE_MODE in ('dual', 'db'):
+            _replace_user_face_embeddings(
+                identity_key=nip,
+                display_name=display_name,
+                embeddings=result['embeddings'],
+                photo_paths=result.get('photo_paths'),
+                user_id=None if is_na else user.id,
+                non_asn_id=user.id if is_na else None,
+                source_type='reregister_web',
+                source_scope='primary',
+            )
         changes.append(f"Wajah di-registrasi ulang ({len(files)} foto baru)")
 
         catat_audit(
             current_user.id, "RE_REGISTER_FACE", target_tbl,
             f"Re-registrasi wajah {user.nama_lengkap} ({nip}) dengan {len(files)} foto baru",
-            target_record_id=nip
+            target_record_id=nip,
+            auto_commit=False,
         )
     elif files and len(files) < 5:
         return jsonify({"error": "Minimal 5 foto wajah diperlukan untuk re-registrasi."}), 400
@@ -2400,9 +2742,11 @@ def update_user_profile(current_user, nip):
         catat_audit(
             current_user.id, "UPDATE_USER", target_tbl,
             f"Update profil {user.nama_lengkap}: {'; '.join(changes)}",
-            target_record_id=nip
+            target_record_id=nip,
+            auto_commit=False,
         )
         db.session.commit()
+        invalidate_embedding_cache(nip)
         return jsonify({"message": f"Profil {user.nama_lengkap} berhasil diperbarui.", "changes": changes}), 200
     else:
         return jsonify({"message": "Tidak ada perubahan yang dilakukan."}), 200
@@ -3213,10 +3557,22 @@ def manage_admin_detail(current_user, id):
 
     if request.method == 'DELETE':
         nama_admin = admin.nama_lengkap
+        admin_nip = str(admin.nip) if admin.nip else None
+        if admin_nip:
+            FaceEmbedding.query.filter_by(identity_key=admin_nip).delete(synchronize_session=False)
         db.session.delete(admin)
-        catat_audit(current_user.id, "DELETE_ADMIN", "users",
-                    f"Menghapus Admin OPD: {nama_admin} (NIP: {admin.nip})",
-                    target_record_id=str(id))
+        catat_audit(
+            current_user.id,
+            "DELETE_ADMIN",
+            "users",
+            f"Menghapus Admin OPD: {nama_admin} (NIP: {admin.nip})",
+            target_record_id=str(id),
+            auto_commit=False,
+        )
+        db.session.commit()
+        if admin_nip:
+            _remove_user_disk_face_dirs(admin_nip)
+            invalidate_embedding_cache(admin_nip)
         return jsonify({"message": f"Admin '{nama_admin}' berhasil dihapus!"}), 200
 
 # ==========================================
@@ -3760,6 +4116,7 @@ def predict_kegiatan():
     """Presensi kegiatan via face scan + validasi device/OPD + duplicate check."""
     if 'photo' not in request.files:
         return jsonify({"error": "Image file is required"}), 400
+    t_req = time.perf_counter()
     device_klien_sn = request.form.get("device_sn", "WEB_APP_01")
     device = Device.query.get(device_klien_sn)
     if not device or not device.verified or device.opd_id is None:
@@ -3793,6 +4150,7 @@ def predict_kegiatan():
     temp_filename = f"{uuid4().hex}.jpg"
     image_path = os.path.join(TEMP_DIR, temp_filename)
     photo.save(image_path)
+    t_emb = time.perf_counter()
     try:
         test_embedding = get_embedding(image_path, allow_fallback=False)
     finally:
@@ -3801,8 +4159,14 @@ def predict_kegiatan():
                 os.remove(image_path)
         except Exception:
             pass
+    embed_ms = _elapsed_ms(t_emb)
 
     if test_embedding is None:
+        total_ms = _elapsed_ms(t_req)
+        print(
+            f"\n🔴 [KEGIATAN] [MODE:{EMBEDDING_STORAGE_MODE}] NO_FACE_DETECTED | Device: {device_klien_sn} | "
+            f"Kecepatan: {_fmt_timing_ms(embed_ms=embed_ms, total_ms=total_ms)}\n"
+        )
         return jsonify({
             "error": "NO_FACE_DETECTED",
             "message": "Wajah tidak terdeteksi dengan jelas."
@@ -3823,6 +4187,7 @@ def predict_kegiatan():
         for oid in invited:
             candidate_ids.update(_get_opd_candidate_ids(oid))
 
+    t_match = time.perf_counter()
     match_res = _match_face_multi_gate(
         test_embedding,
         candidate_ids=candidate_ids,
@@ -3831,24 +4196,26 @@ def predict_kegiatan():
         margin_gap=FACE_MARGIN_GAP,
         require_margin=True,
     )
+    match_ms = _elapsed_ms(t_match)
     top1 = match_res["top1"]
     top2 = match_res["top2"]
     best_nip = top1["nip"] if top1 else "unknown"
     best_name = top1["name"] if top1 else "unknown"
-    best_similarity = top1["centroid"] if top1 else 0.0
+    similarity_pct, mean_pct, max_pct, gap_pct = _extract_score_pcts(match_res)
 
     if not match_res["matched"] or best_nip == "unknown":
-        pct = float(round(best_similarity * 100, 1))
-        mean_pct = float(round(top1["mean"] * 100, 1)) if top1 else 0.0
-        gap_pct = float(round(match_res["margin_gap"] * 100, 1))
-        print(f"\n\U0001f534 [KEGIATAN] UNKNOWN FACE ({match_res['reason']}) | Centroid: {pct}% | Mean: {mean_pct}% | Gap: {gap_pct}% | Evaluated: {match_res['evaluated']}")
+        total_ms = _elapsed_ms(t_req)
+        print(
+            f"\n🔴 [KEGIATAN] [MODE:{EMBEDDING_STORAGE_MODE}] UNKNOWN FACE ({match_res['reason']}) | "
+            f"Centroid: {similarity_pct}% | Mean: {mean_pct}% | Max: {max_pct}% | Gap: {gap_pct}% | "
+            f"Evaluated: {match_res['evaluated']} | Kecepatan: {_fmt_timing_ms(embed_ms, match_ms, total_ms)}"
+        )
         if top1:
             print(f"   ↳ Top1: {top1['name']} ({top1['nip']})")
         if top2:
             print(f"   ↳ Top2: {top2['name']} ({top2['nip']})")
         return jsonify({"error": "UNKNOWN_FACE", "message": "Wajah tidak dikenali."}), 401
 
-    similarity_pct = float(round(best_similarity * 100, 1))
     user = UserAsn.query.filter_by(nip=best_nip).first() or UserNonAsn.query.filter_by(nik=best_nip).first()
     if not user:
         return jsonify({"error": "User tidak ditemukan."}), 404
@@ -3872,7 +4239,11 @@ def predict_kegiatan():
             ).first() is not None
         if not user_invited:
             opd_name = user.opd.nama_opd if user.opd else "?"
-            print(f"\n\U0001f7e1 [KEGIATAN] OPD DITOLAK: {best_name} ({opd_name})")
+            total_ms = _elapsed_ms(t_req)
+            print(
+                f"\n🟡 [KEGIATAN] [MODE:{EMBEDDING_STORAGE_MODE}] OPD DITOLAK: {user.nama_lengkap} ({best_nip} | {opd_name}) | "
+                f"Centroid: {similarity_pct}% | Kecepatan: {_fmt_timing_ms(embed_ms, match_ms, total_ms)}"
+            )
             return jsonify({"error": "OPD_NOT_INVITED",
                 "message": f"Instansi Anda ({opd_name}) tidak diundang ke kegiatan ini."}), 403
 
@@ -3880,7 +4251,12 @@ def predict_kegiatan():
     existing = PresensiKegiatan.query.filter_by(kegiatan_id=kegiatan_id, nip=best_nip).first()
     if existing:
         waktu_dup = existing.waktu_scan.strftime("%H:%M:%S")
-        print(f"\n\U0001f7e1 [KEGIATAN] DUPLIKAT: {user.nama_lengkap}")
+        total_ms = _elapsed_ms(t_req)
+        print(
+            f"\n🟡 [KEGIATAN] [MODE:{EMBEDDING_STORAGE_MODE}] DUPLIKAT: {user.nama_lengkap} ({best_nip}) | "
+            f"Centroid: {similarity_pct}% | Mean: {mean_pct}% | Max: {max_pct}% | Gap: {gap_pct}% | "
+            f"Kecepatan: {_fmt_timing_ms(embed_ms, match_ms, total_ms)}"
+        )
         return jsonify({
             "nip": best_nip,
             "name": user.nama_lengkap,
@@ -3898,7 +4274,13 @@ def predict_kegiatan():
         latitude_scan=lat_scan, longitude_scan=lng_scan)
     db.session.add(new_record)
     db.session.commit()
-    print(f"\n\U0001f7e2 [KEGIATAN] HADIR: {user.nama_lengkap} | {similarity_pct}% | {kegiatan.nama_kegiatan}")
+    total_ms = _elapsed_ms(t_req)
+    print(
+        f"\n🟢 [KEGIATAN] [MODE:{EMBEDDING_STORAGE_MODE}] HADIR: {user.nama_lengkap} ({best_nip}) | "
+        f"Kegiatan: {kegiatan.nama_kegiatan} | Centroid: {similarity_pct}% | Mean: {mean_pct}% | Max: {max_pct}% | Gap: {gap_pct}% | "
+        f"Evaluated: {match_res['evaluated']} | Device: {device_klien_sn}\n"
+        f"   ↳ Kecepatan: {_fmt_timing_ms(embed_ms, match_ms, total_ms)}\n"
+    )
     return jsonify({"nip": best_nip, "name": user.nama_lengkap,
         "status": "Kehadiran Kegiatan Berhasil", "kegiatan": kegiatan.nama_kegiatan,
         "waktu": now.strftime("%H:%M:%S"), "is_duplicate": False}), 200
@@ -5022,6 +5404,22 @@ def migrate_misclassified_asn_to_non_asn(current_user):
     RosterJadwalShift.query.filter_by(user_id=asn_user.id).update(
         {"non_asn_id": non_asn.id, "user_id": None}
     )
+    FaceEmbedding.query.filter_by(
+        identity_key=old_nip,
+        source_scope='primary',
+    ).update(
+        {
+            "identity_key": target_nik,
+            "user_id": None,
+            "non_asn_id": non_asn.id,
+            "display_name": non_asn.nama_lengkap,
+        },
+        synchronize_session=False,
+    )
+    FaceEmbedding.query.filter_by(user_id=asn_user.id).update(
+        {"user_id": None},
+        synchronize_session=False,
+    )
     UserAksesOpd.query.filter_by(user_nip=old_nip).delete()
     db.session.delete(asn_user)
     db.session.commit()
@@ -5043,8 +5441,9 @@ def migrate_misclassified_asn_to_non_asn(current_user):
                     os.remove(old_txt)
                 with open(new_txt, "w", encoding="utf-8") as tf:
                     tf.write(f"[{target_nik}, {non_asn.nama_lengkap}]\n")
-                invalidate_embedding_cache(old_nip)
-                invalidate_embedding_cache(target_nik)
+
+    invalidate_embedding_cache(old_nip)
+    invalidate_embedding_cache(target_nik)
 
     catat_audit(
         current_user.id,
